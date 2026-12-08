@@ -1,0 +1,19 @@
+{
+  "name": "TipNot Aşama 0 Deneme",
+  "short_name": "TipNot D0",
+  "description": "Aşama 0 iPad deneme sayfası: Kalem (D1), Büyük PDF (D2) ve 50 dk Kayıt (D3)",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "orientation": "any",
+  "background_color": "#0f172a",
+  "theme_color": "#0f172a",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}

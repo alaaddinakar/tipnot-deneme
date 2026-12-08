@@ -1,0 +1,399 @@
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0f172a">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="default">
+  <meta name="apple-mobile-web-app-title" content="TipNot D4-D5">
+  <title>TipNot Aşama 0 — D4 (Notebook API) &amp; D5 (Gemini Döküm)</title>
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" href="./icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="./icon.svg">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <div class="wrap">
+    <header>
+      <h1>TipNot Aşama 0 — D4 (Notebook API) + D5 (Döküm ve Kota)</h1>
+      <p>Gizli bilgiler koda yazılmaz; yalnız cihazdaki <code>localStorage</code> içinde tutulur (erişim jetonu yalnız bellekte kalır) ve dışa aktarılan JSON'a <strong>asla</strong> eklenmez.</p>
+    </header>
+
+    <!-- ORTAM VE CANLI DURUM -->
+    <section class="card" aria-label="Ortam durumu">
+      <h2>
+        <span>Ortam ve Oturum Durumu</span>
+        <button id="btnClearLocal" type="button" class="small">Kayıtlı kutuları temizle (localStorage)</button>
+      </h2>
+      <div class="status-grid">
+        <div class="status-box">
+          <strong>Standalone (PWA) mi?</strong>
+          <span id="statusStandalone" class="badge badge-warn">Kontrol ediliyor...</span>
+        </div>
+        <div class="status-box">
+          <strong>GIS Betiği (accounts.google.com)</strong>
+          <span id="statusGis" class="badge badge-warn">Yükleniyor...</span>
+        </div>
+        <div class="status-box">
+          <strong>Giriş penceresi açıldı mı?</strong>
+          <span id="statusPopup" class="badge badge-warn">Henüz açılmadı</span>
+        </div>
+        <div class="status-box">
+          <strong>Jeton döndü mü?</strong>
+          <span id="statusToken" class="badge badge-warn">Hayır</span>
+        </div>
+        <div class="status-box">
+          <strong>Kalıcı depolama (storage.persist)</strong>
+          <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+            <span id="statusPersist" class="badge badge-warn">Bilinmiyor</span>
+            <button id="btnRequestPersist" type="button" class="small">İzin iste</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- D4: GEMINI NOTEBOOK API -->
+    <section class="card" aria-labelledby="h-d4">
+      <h2 id="h-d4">
+        <span>D4. Gemini Notebook API</span>
+        <span class="unverified">Tarayıcı CORS &amp; iPad PWA pencere davranışı: doğrulanmadı</span>
+      </h2>
+
+      <div class="grid-2">
+        <div>
+          <label for="d4ClientId">
+            OAuth İstemci Kimliği (Web uygulaması)
+            <span class="hint">Varsayılan yok; elle girilir, <code>localStorage</code>'da kalır.</span>
+          </label>
+          <input id="d4ClientId" type="text" autocomplete="off" spellcheck="false" placeholder="...apps.googleusercontent.com">
+        </div>
+
+        <div>
+          <label for="d4ProjectId">
+            Google Cloud Proje Numarası veya Kimliği
+            <span class="hint"><code>x-goog-user-project</code> başlığı için. Varsayılan yok.</span>
+          </label>
+          <input id="d4ProjectId" type="text" autocomplete="off" spellcheck="false" placeholder="Proje kimliği veya numarası">
+        </div>
+
+        <div>
+          <label for="d4Scope">
+            OAuth Kapsamı (belgeden öneri)
+            <span class="hint">Okuma+yazma kapsamı (değiştirilebilir).</span>
+          </label>
+          <input id="d4Scope" type="url" spellcheck="false" value="https://www.googleapis.com/auth/notebook">
+        </div>
+
+        <div>
+          <label for="d4ApiBase">
+            API Taban Uç Noktası (belgeden)
+            <span class="hint">REST v1 tabanı (<span class="unverified">CORS doğrulanmadı</span>)</span>
+          </label>
+          <input id="d4ApiBase" type="url" spellcheck="false" value="https://notebook.googleapis.com/v1">
+        </div>
+
+        <div>
+          <label for="d4UploadBase">
+            Dosya Yükleme Taban Uç Noktası (belgeden)
+            <span class="hint"><code>/{defter}/sources:upload?uploadType=media</code> (<span class="unverified">CORS doğrulanmadı</span>)</span>
+          </label>
+          <input id="d4UploadBase" type="url" spellcheck="false" value="https://notebook.googleapis.com/upload/v1">
+        </div>
+
+        <div style="display:flex;align-items:flex-end;">
+          <label class="inline-check" for="d4SendProjectHeader">
+            <input id="d4SendProjectHeader" type="checkbox" checked>
+            <span><code>x-goog-user-project</code> başlığını gönder (belgede zorunlu)</span>
+          </label>
+        </div>
+      </div>
+
+      <h3>1) Google ile Giriş ve Jeton Süresi</h3>
+      <div class="row">
+        <button id="btnGoogleLogin" type="button" class="primary">Google ile giriş</button>
+        <span>Jeton bitiş geri sayımı: <strong id="d4Countdown">--:--</strong></span>
+        <button id="btnOneTapRefresh" type="button" class="warn hidden">Tek dokunuşla yenile</button>
+        <button id="btnForceRefreshTest" type="button" class="small" disabled>Şimdi tek dokunuşla yenile</button>
+        <button id="btnSimulateExpiry" type="button" class="small" disabled>Süre bitişini simüle et</button>
+      </div>
+
+      <h3>2) CORS Ön Testi (Masaüstü ve iPad)</h3>
+      <p style="margin:0 0 8px;font-size:0.86rem;color:var(--muted);">
+        En basit okuma isteğini (<code>GET /notebooks?pageSize=5</code>) gönderir. Herhangi bir HTTP yanıt kodu (200/401/403/404) gelirse tarayıcı CORS ön kontrolü geçmiş demektir; <code>TypeError</code> dönerse CORS veya ağ engeli vardır.
+      </p>
+      <div class="row">
+        <button id="btnD4CorsTest" type="button">CORS ön testi (Defterleri listele)</button>
+      </div>
+
+      <h3>3) Defter Oluştur ve PDF'i Kaynak Ekle</h3>
+      <div class="grid-2">
+        <div>
+          <label for="d4NotebookTitle">Yeni Defter Başlığı (<code>displayName</code>)</label>
+          <input id="d4NotebookTitle" type="text" placeholder="Ör. TipNot Aşama 0 Deneme Defteri">
+          <div class="row">
+            <button id="btnCreateNotebook" type="button">Defter oluştur</button>
+          </div>
+        </div>
+
+        <div>
+          <label for="d4TargetNotebook">
+            Hedef Defter Kaynak Adı
+            <span class="hint">Defter oluşunca otomatik dolar (ör. <code>notebooks/abc123</code>)</span>
+          </label>
+          <input id="d4TargetNotebook" type="text" spellcheck="false" placeholder="notebooks/...">
+        </div>
+      </div>
+
+      <div style="margin-top:12px;">
+        <label for="d4PdfFile">
+          Kaynak Eklenecek PDF Dosyası (belge sınırı: ≤ 200 MiB)
+          <span id="d4PdfFileInfo" class="hint">Henüz dosya seçilmedi.</span>
+        </label>
+        <input id="d4PdfFile" type="file" accept="application/pdf,.pdf">
+        <div class="row">
+          <button id="btnUploadPdf" type="button" class="primary">PDF'i kaynak ekle</button>
+          <button id="btnAbortUpload" type="button" class="danger hidden">Yüklemeyi iptal et</button>
+          <button id="btnCheckSourceState" type="button" class="small" disabled>Son kaynağın durumunu sorgula</button>
+        </div>
+        <progress id="d4UploadProgress" value="0" max="100"></progress>
+        <div id="d4UploadProgressText" style="font-size:0.82rem;color:var(--muted);">Yükleme bekleniyor.</div>
+      </div>
+
+      <h3>D4 İşlem Günlüğü</h3>
+      <div id="d4ResultsLog" class="log-box" aria-live="polite">Henüz D4 işlemi çalıştırılmadı.</div>
+    </section>
+
+    <!-- D5: GEMINI SES DÖKÜMÜ VE KOTA -->
+    <section class="card" aria-labelledby="h-d5">
+      <h2 id="h-d5">
+        <span>D5. Gemini API Ses Dökümü ve Kota</span>
+        <span class="unverified">Aktif ücretsiz model kodu ve RPM/TPM/RPD kotaları: doğrulanmadı</span>
+      </h2>
+
+      <div class="grid-2">
+        <div>
+          <label for="d5ApiKey">
+            Gemini API Anahtarı (Google AI Studio)
+            <span class="hint">Varsayılan yok; <code>localStorage</code>'da kalır, JSON'a girmez.</span>
+          </label>
+          <div style="display:flex;gap:6px;">
+            <input id="d5ApiKey" type="password" autocomplete="off" spellcheck="false" placeholder="AI Studio ücretsiz API anahtarı">
+            <button id="btnToggleApiKey" type="button" class="small">Göster</button>
+          </div>
+        </div>
+
+        <div>
+          <label for="d5Model">
+            Model Adı (belgeden öneri — <span class="unverified">doğrulanmadı</span>)
+            <span class="hint">Hesabınızdaki kesin kodu "Modelleri listele" ile doğrulayın.</span>
+          </label>
+          <div style="display:flex;gap:6px;">
+            <input id="d5Model" type="text" spellcheck="false" value="gemini-flash-latest">
+            <button id="btnListModels" type="button" class="small">Modelleri listele</button>
+          </div>
+          <div class="chips">
+            <button type="button" class="chip" data-model-preset="gemini-flash-latest">gemini-flash-latest</button>
+            <button type="button" class="chip" data-model-preset="gemini-3.5-flash-lite">gemini-3.5-flash-lite</button>
+            <button type="button" class="chip" data-model-preset="gemini-3.6-flash">gemini-3.6-flash</button>
+            <button type="button" class="chip" data-model-preset="gemini-2.5-flash">gemini-2.5-flash</button>
+          </div>
+          <select id="d5ModelsSelect" class="hidden" style="margin-top:6px;" aria-label="API'den çekilen modeller"></select>
+        </div>
+
+        <div>
+          <label for="d5ApiBase">
+            Gemini API Taban Uç Noktası (belgeden)
+            <span class="hint"><code>/models/{model}:generateContent</code> çağrılır.</span>
+          </label>
+          <input id="d5ApiBase" type="url" spellcheck="false" value="https://generativelanguage.googleapis.com/v1beta">
+        </div>
+
+        <div>
+          <label for="d5FallbackSegSec">
+            Varsayılan Parça Süresi (sn)
+            <span class="hint">Ses meta verisinden süre okunamazsa kota hesabında kullanılır.</span>
+          </label>
+          <input id="d5FallbackSegSec" type="number" min="1" max="3600" value="60">
+        </div>
+      </div>
+
+      <div style="margin-top:10px;">
+        <label for="d5Prompt">
+          Döküm İstemi (Türkçe tıp dersi, birebir, uydurma/düzeltme yasak)
+        </label>
+        <textarea id="d5Prompt" rows="4"></textarea>
+      </div>
+
+      <h3>1) Ses Parçaları ve Bölüm Haritası</h3>
+      <div class="grid-2">
+        <div>
+          <label for="d5AudioFiles">
+            Ses Dosyaları (çoklu seçim)
+            <span class="hint">Ad biçimi: <code>seg-&lt;kayitId&gt;-&lt;sira&gt;-&lt;baslangicEpochMs&gt;.&lt;uzanti&gt;</code> (istek ≤ 20 MB)</span>
+          </label>
+          <input id="d5AudioFiles" type="file" accept="audio/*,.m4a,.mp3,.wav,.webm,.ogg,.opus,.aac,.flac,.mp4" multiple>
+        </div>
+
+        <div>
+          <label for="d5SegmentMapFile">
+            İsteğe Bağlı <code>bolum-haritasi.json</code>
+            <span class="hint">Parça başlangıç zamanı veya süresini eşleştirmek için.</span>
+          </label>
+          <input id="d5SegmentMapFile" type="file" accept="application/json,.json">
+          <div id="d5SegmentMapStatus" style="font-size:0.8rem;color:var(--muted);">Bölüm haritası seçilmedi (zaman dosya adından okunur).</div>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>#</th>
+              <th>Dosya Adı</th>
+              <th>Kayıt / Sıra</th>
+              <th>Başlangıç (Mutlak Saat)</th>
+              <th>Süre</th>
+              <th>Ham / Tahmini İstek Boyutu</th>
+            </tr>
+          </thead>
+          <tbody id="d5SelectedFilesBody">
+            <tr><td colspan="6" style="color:var(--muted);">Henüz ses dosyası seçilmedi.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="row">
+        <button id="btnD5ShortTest" type="button">Kısa CORS/biçim testi (İlk dosyayla tek istek)</button>
+        <button id="btnD5TranscribeAll" type="button" class="primary">Dök (Tüm uygun parçalar)</button>
+        <button id="btnD5Stop" type="button" class="danger hidden">Durdur</button>
+      </div>
+
+      <h3>2) İstek Sonuçları ve Jeton Kullanımı (<code>usageMetadata</code>)</h3>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>Parça</th>
+              <th>İstek Gövdesi</th>
+              <th>Süre (ms)</th>
+              <th>HTTP</th>
+              <th>Giriş / Çıkış / Düşünme / Toplam Jeton</th>
+              <th>Durum / Hata</th>
+            </tr>
+          </thead>
+          <tbody id="d5RequestTableBody">
+            <tr><td colspan="6" style="color:var(--muted);">Henüz döküm isteği gönderilmedi.</td></tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div id="d5TotalsSummary" class="note-box">
+        Toplamlar: 0 istek | 0.0 dk ses | 0 toplam jeton
+      </div>
+
+      <h3>3) Yoğun Gün Kota Hesabı (4 ders × 5 ⭐ ≈ 80 dk ses)</h3>
+      <div class="note-box warn-note">
+        Ücretsiz katman sınırları Google AI Studio projesine ve modele göre değişir (<span class="unverified">doğrulanmadı</span>).
+        Kendi sınırlarınızı <a href="https://aistudio.google.com/rate-limit" target="_blank" rel="noopener noreferrer">AI Studio Rate Limits</a> panelinden aşağıdaki kutulara girin.
+      </div>
+      <div class="grid-3">
+        <div>
+          <label for="d5QuotaRpm">RPM Sınırı (dk başına istek)</label>
+          <input id="d5QuotaRpm" type="number" min="1" placeholder="Ör. 10 (belgeden girin)">
+        </div>
+        <div>
+          <label for="d5QuotaTpm">TPM Sınırı (dk başına jeton)</label>
+          <input id="d5QuotaTpm" type="number" min="1" placeholder="Ör. 250000 (belgeden girin)">
+        </div>
+        <div>
+          <label for="d5QuotaRpd">RPD Sınırı (günlük istek)</label>
+          <input id="d5QuotaRpd" type="number" min="1" placeholder="Ör. 500 (belgeden girin)">
+        </div>
+      </div>
+      <div style="margin-top:8px;max-width:260px;">
+        <label for="d5BusyDayMinutes">Hedef Yoğun Gün Ses Süresi (dk)</label>
+        <input id="d5BusyDayMinutes" type="number" min="1" value="80">
+      </div>
+      <div id="d5QuotaVerdict" class="note-box">
+        Kota değerlendirmesi için en az bir döküm isteği çalıştırın ve yukarıdaki RPM / TPM / RPD sınırlarını girin.
+      </div>
+
+      <h3>4) Düzenlenebilir Döküm ve Hata İşaretleme</h3>
+      <p style="margin:0 0 8px;font-size:0.86rem;color:var(--muted);">
+        Parçaları dinleyerek metni düzenleyin; satır başlığına dokunarak veya etiket düğmeleriyle <strong>anlam bozan hata</strong> (hedef: 2 dk başına ≤ 2) ve <strong>uydurma</strong> (hedef: 0) işaretleyin.
+      </p>
+
+      <div id="d5AudioPlayers" class="audio-players"></div>
+
+      <div class="status-grid" style="margin:10px 0;">
+        <div class="status-box">
+          <strong>Toplam Satır</strong>
+          <span id="cntTotalLines">0</span>
+        </div>
+        <div class="status-box">
+          <strong>Anlam Bozan Hata</strong>
+          <span id="cntMeaningError" class="badge badge-ok">0</span>
+        </div>
+        <div class="status-box">
+          <strong>2 dk Başına Anlam Bozan (Hedef ≤ 2)</strong>
+          <span id="cntMeaningPer2Min" class="badge badge-ok">0.00</span>
+        </div>
+        <div class="status-box">
+          <strong>Uydurma Cümle (Hedef = 0)</strong>
+          <span id="cntHallucination" class="badge badge-ok">0</span>
+        </div>
+        <div class="status-box">
+          <strong>Ölçülen En Büyük Damga Sapması (sn, ≤ 5)</strong>
+          <input id="d5MaxDriftSec" type="number" min="0" step="0.5" placeholder="Dinleyerek girin" style="padding:4px 6px;margin-top:2px;">
+        </div>
+      </div>
+
+      <div id="d5TranscriptLines" class="transcript-list">
+        <div style="color:var(--muted);font-size:0.88rem;">Henüz döküm satırı yok.</div>
+      </div>
+
+      <details style="margin-top:12px;">
+        <summary style="cursor:pointer;font-weight:600;font-size:0.9rem;">Toplu düzenlenebilir düz metin görünümü</summary>
+        <div style="margin-top:8px;">
+          <textarea id="d5RawEditableText" rows="7" placeholder="Döküm oluştuğunda tüm satırlar burada düz metin olarak görünür ve düzenlenebilir."></textarea>
+          <div class="row">
+            <button id="btnSyncRawText" type="button" class="small">Düz metin değişikliklerini satır listesine uygula</button>
+          </div>
+        </div>
+      </details>
+    </section>
+
+    <!-- SONUÇLARI JSON İNDİR / PAYLAŞ -->
+    <section class="card" aria-labelledby="h-export">
+      <h2 id="h-export">Sonuçları JSON İndir / Paylaş</h2>
+      <p style="margin:0 0 8px;font-size:0.86rem;color:var(--muted);">
+        OAuth istemci kimliği, Google Cloud proje numarası/kimliği, erişim jetonu ve Gemini API anahtarı JSON çıktısına <strong>kesinlikle dahil edilmez</strong> ve hata metinlerinden otomatik maskelenir.
+      </p>
+
+      <label class="inline-check" for="chkIncludeTranscript">
+        <input id="chkIncludeTranscript" type="checkbox" checked>
+        <span>Düzenlenmiş döküm satırlarını ve hata etiketlerini JSON'a dahil et</span>
+      </label>
+
+      <div style="margin-top:8px;">
+        <label for="d5Notes">Deneme Gözlem Notu (iPad modeli, iPadOS sürümü, NotebookLM'de göründü mü vb.)</label>
+        <textarea id="d5Notes" rows="2" placeholder="Ör. iPad Air M2, iPadOS 18.x, PWA'da defter ve PDF NotebookLM'de göründü."></textarea>
+      </div>
+
+      <div class="row">
+        <button id="btnDownloadJson" type="button" class="primary">Sonuçları JSON indir</button>
+        <button id="btnShareJson" type="button">Sonuçları paylaş / kopyala</button>
+      </div>
+      <div id="jsonExportStatus" style="margin-top:8px;font-size:0.85rem;color:var(--muted);"></div>
+      <details style="margin-top:8px;">
+        <summary style="cursor:pointer;font-size:0.86rem;font-weight:600;">JSON ön izlemesi (gizlilik kontrolü için)</summary>
+        <pre id="jsonPreview" class="log-box" style="margin-top:6px;">İndir veya Paylaş düğmesine basıldığında ön izleme burada güncellenir.</pre>
+      </details>
+    </section>
+  </div>
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>

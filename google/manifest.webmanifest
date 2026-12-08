@@ -1,0 +1,19 @@
+{
+  "name": "TipNot Aşama 0 — D4 & D5 Denemesi",
+  "short_name": "TipNot D4-D5",
+  "description": "Aşama 0: Gemini Notebook API (D4) ve Gemini Ses Dökümü (D5) tarayıcı/PWA denemesi",
+  "start_url": "./index.html",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#f8fafc",
+  "theme_color": "#0f172a",
+  "lang": "tr",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ]
+}

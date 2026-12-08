@@ -1,0 +1,182 @@
+<!doctype html>
+<html lang="tr">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+  <meta name="apple-mobile-web-app-title" content="TipNot D0">
+  <meta name="theme-color" content="#0f172a">
+  <title>TipNot — Aşama 0 Deneme (D1 + D2 + D3)</title>
+  <link rel="manifest" href="./manifest.webmanifest">
+  <link rel="icon" href="./icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="./icon.svg">
+  <link rel="stylesheet" href="./styles.css">
+</head>
+<body>
+  <!-- Büyük Kırmızı Uyarı: kayıt kesildiğinde kullanıcı kapatana kadar kalır -->
+  <div id="redAlertBanner" class="red-alert hidden" role="alert" aria-live="assertive">
+    <div class="red-alert-content">
+      <div class="red-alert-title">KAYIT DURDU / KESİLDİ!</div>
+      <div id="redAlertReason" class="red-alert-reason"></div>
+      <div id="redAlertTime" class="red-alert-time"></div>
+      <button id="btnDismissRedAlert" class="btn btn-white" type="button">Uyarıyı Kapat</button>
+    </div>
+  </div>
+
+  <!-- Üst Araç Çubuğu -->
+  <header class="toolbar">
+    <div class="toolbar-row">
+      <!-- Kalem (D1) -->
+      <div class="tool-group">
+        <button id="btnInkMode" class="btn btn-accent" type="button" title="Ham mod / perfect-freehand geçişi">Kalem: Ham</button>
+        <button id="btnListenMode" class="btn" type="button" title="Dokunarak çizginin ses anına git">Dinle: Kapalı</button>
+        <div class="swatch-group" role="group" aria-label="Kalem rengi">
+          <button class="swatch active" data-color="#111827" style="background:#111827" title="Siyah" type="button"></button>
+          <button class="swatch" data-color="#1d4ed8" style="background:#1d4ed8" title="Mavi" type="button"></button>
+          <button class="swatch" data-color="#dc2626" style="background:#dc2626" title="Kırmızı" type="button"></button>
+          <button class="swatch" data-color="#059669" style="background:#059669" title="Yeşil" type="button"></button>
+        </div>
+        <select id="selPenSize" class="select-compact" title="Kalem kalınlığı">
+          <option value="2">İnce</option>
+          <option value="3.5" selected>Orta</option>
+          <option value="6">Kalın</option>
+        </select>
+        <button id="btnUndo" class="btn" type="button" title="Son çizgiyi geri al">Geri Al</button>
+        <label class="chk-inline" title="Masaüstü testi için fare ile çizime izin ver (iPad'de kapalı tutun)">
+          <input id="chkMouseDraw" type="checkbox">
+          <span>Fare</span>
+        </label>
+      </div>
+
+      <!-- PDF (D2) -->
+      <div class="tool-group">
+        <select id="selPdfOpenMode" class="select-compact" title="PDF açma yolu">
+          <option value="objecturl-range">PDF: ObjectURL+Aralık</option>
+          <option value="arraybuffer">PDF: ArrayBuffer</option>
+        </select>
+        <label class="btn btn-file">
+          PDF Aç
+          <input id="inputPdfFile" type="file" accept="application/pdf,.pdf" hidden>
+        </label>
+        <button id="btnBlankPage" class="btn" type="button" title="Boş sayfa moduna dön veya yeni boş sayfa ekle">+ Boş</button>
+        <div class="jump-group">
+          <button id="btnPrevPage" class="btn btn-icon" type="button" title="Önceki sayfa">◀</button>
+          <input id="inputJumpPage" class="input-page" type="number" min="1" value="1" inputmode="numeric" aria-label="Sayfa numarası">
+          <span id="lblTotalPages" class="lbl-muted">/ 1</span>
+          <button id="btnJumpPage" class="btn" type="button">Git</button>
+          <button id="btnNextPage" class="btn btn-icon" type="button" title="Sonraki sayfa">▶</button>
+        </div>
+        <div class="zoom-group">
+          <button id="btnZoomOut" class="btn btn-icon" type="button" title="Uzaklaştır">−</button>
+          <span id="lblZoom" class="lbl-muted">100%</span>
+          <button id="btnZoomIn" class="btn btn-icon" type="button" title="Yakınlaştır">+</button>
+        </div>
+      </div>
+
+      <!-- Kayıt (D3) + Yıldız + Paneller -->
+      <div class="tool-group">
+        <button id="btnRecToggle" class="btn btn-rec" type="button">● Kayıt</button>
+        <button id="btnRecPause" class="btn" type="button" disabled>Duraklat</button>
+        <span id="lblRecTimer" class="rec-timer">00:00</span>
+        <button id="btnStar" class="btn btn-star" type="button" title="Bu anı ve sayfayı ⭐ olarak işaretle">⭐ Soru gelir</button>
+        <button id="btnRecordings" class="btn" type="button">Kayıtlar (<span id="lblSegCount">0</span>)</button>
+        <button id="btnResults" class="btn btn-primary" type="button">Sonuçlar</button>
+      </div>
+    </div>
+
+    <!-- Durum / Canlı Ölçüm Şeridi -->
+    <div class="status-strip">
+      <span id="badgePdfLib" class="pill pill-warn">pdf.js ...</span>
+      <span id="badgeFreehandLib" class="pill pill-warn">perfect-freehand ...</span>
+      <span id="badgeSaveState" class="pill pill-ok">Hazır</span>
+      <span id="badgeHz" class="pill">Hz: —</span>
+      <span id="badgeLatency" class="pill">Gecikme p50/p95: —</span>
+      <span id="badgeBroken" class="pill">Kopan: 0/0</span>
+      <span id="badgePdfTiming" class="pill">PDF: Boş sayfa</span>
+      <span id="badgeAudioStore" class="pill">Depo: —</span>
+      <span id="badgeWakeLock" class="pill">WakeLock: —</span>
+      <span id="badgeGap" class="pill">Geçiş: —</span>
+    </div>
+  </header>
+
+  <!-- Ana Görüntüleyici Alanı -->
+  <main id="viewport" class="viewport">
+    <div id="pagesContainer" class="pages-container"></div>
+  </main>
+
+  <!-- Alt Ses Çalar Şeridi -->
+  <section id="audioBar" class="audio-bar hidden" aria-label="Ses çalar">
+    <div class="audio-bar-info">
+      <strong id="audioBarTitle">Parça yok</strong>
+      <span id="audioBarMeta" class="lbl-muted"></span>
+    </div>
+    <div class="audio-bar-controls">
+      <button id="btnAudioBack" class="btn" type="button">-10s</button>
+      <audio id="audioPlayer" controls playsinline></audio>
+      <button id="btnAudioFwd" class="btn" type="button">+10s</button>
+      <button id="btnAudioClose" class="btn btn-icon" type="button" title="Çaları gizle">✕</button>
+    </div>
+  </section>
+
+  <!-- Bildirim (Toast) -->
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+  <!-- Kayıtlar & ⭐ Çekmecesi -->
+  <aside id="drawerRecordings" class="modal hidden" aria-hidden="true">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-header">
+        <h2>Kayıtlar, ⭐ İşaretleri ve Dışa Aktarma</h2>
+        <button class="btn btn-icon" data-close-modal="drawerRecordings" type="button">✕</button>
+      </div>
+      <div class="modal-body">
+        <div class="export-bar">
+          <div class="export-row">
+            <label class="lbl-inline">
+              Parça süresi:
+              <select id="selSegmentSec" class="select-compact">
+                <option value="90" selected>90 sn (standart)</option>
+                <option value="60">60 sn</option>
+                <option value="15">15 sn (hızlı test)</option>
+              </select>
+            </label>
+            <button id="btnExportStars" class="btn btn-star" type="button">⭐ parçalarını dışa aktar (±2 dk)</button>
+            <button id="btnClearPageStrokes" class="btn btn-danger-outline" type="button">Bu Sayfa Çizgilerini Sil</button>
+          </div>
+          <div id="exportStatus" class="hint-text"></div>
+          <div id="exportFallbackLinks" class="fallback-links hidden"></div>
+        </div>
+
+        <div class="split-grid">
+          <div>
+            <h3>⭐ Soru Gelir İşaretleri (<span id="lblStarsCount">0</span>)</h3>
+            <div id="starsList" class="item-list"></div>
+          </div>
+          <div>
+            <h3>Diskteki Ses Parçaları (<span id="lblDrawerSegCount">0</span>)</h3>
+            <div id="segmentsList" class="item-list"></div>
+          </div>
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <!-- Sonuç Paneli (Cihaz, Özellikler, Ölçümler, JSON Dışa Aktar) -->
+  <aside id="modalResults" class="modal hidden" aria-hidden="true">
+    <div class="modal-card modal-card-wide">
+      <div class="modal-header">
+        <h2>Aşama 0 Sonuç Paneli</h2>
+        <div class="header-actions">
+          <button id="btnResetD1Metrics" class="btn" type="button">D1 Sayaç Sıfırla</button>
+          <button id="btnCopyResults" class="btn" type="button">JSON Kopyala</button>
+          <button id="btnExportResults" class="btn btn-primary" type="button">Sonuçları JSON indir/paylaş</button>
+          <button class="btn btn-icon" data-close-modal="modalResults" type="button">✕</button>
+        </div>
+      </div>
+      <div id="resultsBody" class="modal-body results-body"></div>
+    </div>
+  </aside>
+
+  <script type="module" src="./js/app.js"></script>
+</body>
+</html>

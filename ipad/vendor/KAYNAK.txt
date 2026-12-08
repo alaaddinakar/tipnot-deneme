@@ -1,0 +1,15 @@
+pdfjs-dist 6.5.438 (Apache-2.0, Mozilla)
+  integrity sha512-vg8Pw1x+AFKy4AMDvhuWl5cOYV8d698UoEANoFFhc79hqXDnZQqnOXoxw3HG907WHOg1JYOvLhP756boddFxpA==
+  build/pdf.min.mjs -> pdfjs/pdf.mjs
+  build/pdf.worker.min.mjs -> pdfjs/pdf.worker.mjs
+  cmaps/, standard_fonts/, wasm/ (taranmış PDF görüntü çözücüleri), iccs/
+  getDocument seçenekleri: cMapUrl, standardFontDataUrl, wasmUrl, iccUrl bu klasörlere işaret etmeli.
+
+perfect-freehand 1.2.3 (MIT, Steve Ruiz)
+  integrity sha512-bHZSfqDHGNlPpgH2yxXgPHlQSPpEbo+qg7li0M78J9vNAi2yjwLeA4x79BEQhX44lEWpCLSFCeRZwpw0niiXPA==
+  dist/esm/index.mjs -> perfect-freehand.mjs
+
+Nasıl alındı (2026-12-08): npm pack (npm install yok, bağımlılık yok), bütünlük npm kayıt defteriyle eşleşti,
+kurulum betiği yok, dışarıya bağlanan kod yok. OSV: bu sürümlerde bilinen açık yok.
+pdf.js 6.2.108'den eski sürüm KULLANILMAZ (GHSA-hq66-cqwq-w95j: kötü PDF ile JavaScript çalıştırma).
+Haftalık indirme: pdfjs-dist ~68 milyon, perfect-freehand ~5,3 milyon.

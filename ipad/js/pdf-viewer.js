@@ -1,0 +1,1170 @@
+// PDF (D2) + Boş Sayfa + Kalem Tuvali (D1) + Sanallaştırma (görünen ±1)
+
+import {
+  saveStroke,
+  deleteStroke,
+  getStrokesByPage,
+  clearStrokesByPage,
+  getMeta,
+  setMeta,
+} from './db.js';
+import {
+  drawStroke,
+  drawRawSegment,
+  redrawAllStrokes,
+  findClosestStroke,
+  isFreehandAvailable,
+} from './ink.js';
+import { normalizeEventTimeStamp } from './metrics.js';
+
+const MAX_DPR = 2;
+const MAX_CANVAS_PIXELS = 4_000_000; // Tuval başına 4 MP üst sınır (iPad Safari bellek koruması)
+const DEFAULT_ASPECT = 1123 / 794; // A4 oranı
+
+let pdfjsLib = null;
+
+export async function loadPdfJs() {
+  try {
+    const pdfUrl = new URL('../vendor/pdfjs/pdf.mjs', import.meta.url).href;
+    const workerUrl = new URL('../vendor/pdfjs/pdf.worker.mjs', import.meta.url).href;
+    const mod = await import(pdfUrl);
+    const lib = mod.getDocument ? mod : (mod.default || mod);
+    if (!lib || typeof lib.getDocument !== 'function') {
+      throw new Error('pdf.js getDocument bulunamadı');
+    }
+    if (lib.GlobalWorkerOptions) {
+      lib.GlobalWorkerOptions.workerSrc = workerUrl;
+    }
+    pdfjsLib = lib;
+    return {
+      loaded: true,
+      version: lib.version || 'bilinmiyor',
+      status: `yüklü${lib.version ? ' (v' + lib.version + ')' : ''}`,
+    };
+  } catch (err) {
+    pdfjsLib = null;
+    return {
+      loaded: false,
+      version: null,
+      status: 'pdf.js yok',
+      error: err && err.message ? err.message : String(err),
+    };
+  }
+}
+
+export function isPdfJsAvailable() {
+  return Boolean(pdfjsLib);
+}
+
+export class DocumentViewer {
+  constructor(options) {
+    this.viewportEl = options.viewportEl;
+    this.pagesContainerEl = options.pagesContainerEl;
+    this.metrics = options.metrics;
+    this.onSaveState = options.onSaveState || (() => {});
+    this.onPageChange = options.onPageChange || (() => {});
+    this.onZoomChange = options.onZoomChange || (() => {});
+    this.onLatencyUpdate = options.onLatencyUpdate || (() => {});
+    this.onPdfTiming = options.onPdfTiming || (() => {});
+    this.onStrokeAudioSeek = options.onStrokeAudioSeek || (() => {});
+    this.onStarClick = options.onStarClick || (() => {});
+    this.onToast = options.onToast || (() => {});
+
+    this.docId = 'blank';
+    this.pdfDoc = null;
+    this.activeBlobUrl = null;
+    this.numPages = 1;
+    this.currentPage = 1;
+    this.zoom = 1;
+    this.basePageWidth = this._computeBaseWidth();
+    this.defaultAspect = DEFAULT_ASPECT;
+
+    // Kalem ayarları
+    this.inkMode = 'raw'; // 'raw' | 'perfect-freehand'
+    this.penColor = '#111827';
+    this.penSize = 3.5;
+    this.listenMode = false;
+    this.allowMouseDraw = false;
+
+    // Sayfa slotları: 1-indexed dizi
+    this.slots = [];
+    this.renderedPages = new Set();
+    this.allocatedPages = new Set();
+    this.starsByPage = new Map(); // pageNum -> [star]
+
+    // Tek ortak canlı çizim tuvali (sadece perfect-freehand aktif çizim sırasında)
+    this.liveCanvas = document.createElement('canvas');
+    this.liveCanvas.className = 'live-canvas';
+
+    // Aktif kalem çizimi durumu
+    this.activeStroke = null;
+    this.pendingMovePts = [];
+    this.pendingLatencyTs = null;
+    this.drawRafId = null;
+    this.lastActiveDrawRafTs = null;
+    this.brokenMoveFlag = false;
+
+    // Parmak kaydırma / yakınlaştırma / uzun basma durumu
+    this.touches = new Map();
+    this.pinchState = null;
+    this.longPressTimer = null;
+    this.inertiaRafId = null;
+    this.scrollVelocity = { vx: 0, vy: 0, lastTs: 0 };
+    this.scrollUpdateRaf = null;
+
+    this._bindViewportEvents();
+  }
+
+  _computeBaseWidth() {
+    const w = this.viewportEl.clientWidth || window.innerWidth || 768;
+    return Math.max(300, Math.min(w - 28, 860));
+  }
+
+  _calcCanvasSize(cssW, cssH) {
+    let dpr = Math.min(window.devicePixelRatio || 1, MAX_DPR);
+    const rawPixels = cssW * dpr * cssH * dpr;
+    if (rawPixels > MAX_CANVAS_PIXELS && cssW > 0 && cssH > 0) {
+      dpr = Math.sqrt(MAX_CANVAS_PIXELS / (cssW * cssH));
+    }
+    return {
+      dpr,
+      pxW: Math.max(1, Math.round(cssW * dpr)),
+      pxH: Math.max(1, Math.round(cssH * dpr)),
+    };
+  }
+
+  async initBlankMode() {
+    this._destroyPdfDoc();
+    this.docId = 'blank';
+    let savedCount = 1;
+    try {
+      const v = await getMeta('blankPageCount');
+      if (typeof v === 'number' && v >= 1 && v <= 200) savedCount = v;
+    } catch (_) {}
+
+    this.numPages = savedCount;
+    this.defaultAspect = DEFAULT_ASPECT;
+    this.currentPage = 1;
+    this._rebuildSlots();
+    this.onPageChange(1, this.numPages);
+    this.onPdfTiming('Boş sayfa modu');
+    await this.updateVisiblePages();
+  }
+
+  async addBlankPage() {
+    if (this.pdfDoc) {
+      // PDF açıkken boş sayfa moduna dön
+      await this.initBlankMode();
+      this.onToast('Boş sayfa moduna geçildi');
+      return;
+    }
+    this.numPages += 1;
+    setMeta('blankPageCount', this.numPages).catch(() => {});
+    const slot = this._createSlot(this.numPages);
+    this.slots[this.numPages] = slot;
+    this.pagesContainerEl.appendChild(slot.el);
+    this.onPageChange(this.currentPage, this.numPages);
+    await this.jumpToPage(this.numPages);
+  }
+
+  _destroyPdfDoc() {
+    for (const pageNum of Array.from(new Set([...this.renderedPages, ...this.allocatedPages]))) {
+      this._releaseSlot(pageNum);
+    }
+    this.renderedPages.clear();
+    this.allocatedPages.clear();
+    if (this.pdfDoc) {
+      try {
+        this.pdfDoc.destroy();
+      } catch (_) {}
+      this.pdfDoc = null;
+    }
+    if (this.activeBlobUrl) {
+      URL.revokeObjectURL(this.activeBlobUrl);
+      this.activeBlobUrl = null;
+    }
+  }
+
+  async openPdfFile(file, openMode = 'objecturl-range') {
+    if (!pdfjsLib) {
+      const msg = 'pdf.js yok (deneme/ipad/vendor/pdfjs/pdf.mjs bulunamadı)';
+      this.metrics.recordPdfOpen({
+        mode: openMode,
+        filename: file.name,
+        sizeMB: Math.round((file.size / (1024 * 1024)) * 100) / 100,
+        numPages: 0,
+        ok: false,
+        error: msg,
+        openMs: 0,
+        firstPageMs: null,
+      });
+      this.onPdfTiming('pdf.js yok');
+      this.onToast(msg);
+      return false;
+    }
+
+    this._destroyPdfDoc();
+    const sizeMB = Math.round((file.size / (1024 * 1024)) * 100) / 100;
+    const tStart = performance.now();
+    this.onPdfTiming(`Açılıyor (${openMode})...`);
+
+    let loadingTask = null;
+    let blobUrl = null;
+    try {
+      const commonOpts = {
+        cMapUrl: new URL('../vendor/pdfjs/cmaps/', import.meta.url).href,
+        cMapPacked: true,
+        standardFontDataUrl: new URL('../vendor/pdfjs/standard_fonts/', import.meta.url).href,
+        wasmUrl: new URL('../vendor/pdfjs/wasm/', import.meta.url).href,
+        iccUrl: new URL('../vendor/pdfjs/iccs/', import.meta.url).href,
+      };
+      if (openMode === 'objecturl-range') {
+        blobUrl = URL.createObjectURL(file);
+        this.activeBlobUrl = blobUrl;
+        loadingTask = pdfjsLib.getDocument({
+          ...commonOpts,
+          url: blobUrl,
+          disableAutoFetch: true,
+          disableStream: true,
+        });
+      } else {
+        const buffer = await file.arrayBuffer();
+        loadingTask = pdfjsLib.getDocument({
+          ...commonOpts,
+          data: new Uint8Array(buffer),
+        });
+      }
+
+      const pdfDoc = await loadingTask.promise;
+      const openMs = Math.round((performance.now() - tStart) * 10) / 10;
+
+      // İlk sayfanın oranını al
+      const firstPage = await pdfDoc.getPage(1);
+      const vp1 = firstPage.getViewport({ scale: 1 });
+      this.defaultAspect = vp1.height / vp1.width;
+
+      this.pdfDoc = pdfDoc;
+      this.docId = `pdf:${file.name}:${file.size}`;
+      this.numPages = pdfDoc.numPages;
+      this.currentPage = 1;
+
+      this._rebuildSlots();
+      this.viewportEl.scrollTop = 0;
+      this.onPageChange(1, this.numPages);
+
+      // İlk sayfayı hemen çiz ve toplam ilk-sayfa süresini ölç
+      await this._renderSlot(1);
+      const firstPageMs = Math.round((performance.now() - tStart) * 10) / 10;
+
+      // Komşu sayfa (+1) da hazırlansın
+      this.updateVisiblePages();
+
+      this.metrics.recordPdfOpen({
+        mode: openMode,
+        filename: file.name,
+        sizeMB,
+        numPages: pdfDoc.numPages,
+        ok: true,
+        error: null,
+        openMs,
+        firstPageMs,
+      });
+
+      this.onPdfTiming(`${file.name} (${pdfDoc.numPages}s, ${sizeMB}MB) | ilk: ${firstPageMs} ms`);
+      this.onToast(`PDF açıldı (${openMode}): ilk sayfa ${firstPageMs} ms`);
+      return true;
+    } catch (err) {
+      const failMs = Math.round((performance.now() - tStart) * 10) / 10;
+      if (blobUrl) {
+        URL.revokeObjectURL(blobUrl);
+        if (this.activeBlobUrl === blobUrl) this.activeBlobUrl = null;
+      }
+      const errMsg = err && err.message ? err.message : String(err);
+      this.metrics.recordPdfOpen({
+        mode: openMode,
+        filename: file.name,
+        sizeMB,
+        numPages: 0,
+        ok: false,
+        error: errMsg,
+        openMs: failMs,
+        firstPageMs: null,
+      });
+      this.onPdfTiming(`PDF hata (${openMode}): ${errMsg}`);
+      this.onToast(`PDF açılamadı (${openMode}): ${errMsg}`);
+      await this.initBlankMode();
+      return false;
+    }
+  }
+
+  _rebuildSlots() {
+    this.pagesContainerEl.innerHTML = '';
+    this.slots = new Array(this.numPages + 1);
+    this.renderedPages.clear();
+    this.allocatedPages.clear();
+
+    const frag = document.createDocumentFragment();
+    for (let i = 1; i <= this.numPages; i++) {
+      const slot = this._createSlot(i);
+      this.slots[i] = slot;
+      frag.appendChild(slot.el);
+    }
+    this.pagesContainerEl.appendChild(frag);
+  }
+
+  _createSlot(pageNum) {
+    const cssW = Math.round(this.basePageWidth * this.zoom);
+    const cssH = Math.round(cssW * this.defaultAspect);
+
+    const el = document.createElement('div');
+    el.className = 'page-slot';
+    el.dataset.page = String(pageNum);
+    el.style.width = `${cssW}px`;
+    el.style.height = `${cssH}px`;
+
+    const pdfCanvas = document.createElement('canvas');
+    pdfCanvas.className = 'pdf-canvas';
+    pdfCanvas.width = 0;
+    pdfCanvas.height = 0;
+
+    const inkCanvas = document.createElement('canvas');
+    inkCanvas.className = 'ink-canvas';
+    inkCanvas.width = 0;
+    inkCanvas.height = 0;
+    inkCanvas.dataset.page = String(pageNum);
+
+    const badge = document.createElement('div');
+    badge.className = 'page-badge';
+    badge.textContent = `${pageNum} / ${this.numPages}`;
+
+    const starRail = document.createElement('div');
+    starRail.className = 'star-rail';
+
+    el.appendChild(pdfCanvas);
+    el.appendChild(inkCanvas);
+    el.appendChild(badge);
+    el.appendChild(starRail);
+
+    const slot = {
+      pageNum,
+      el,
+      pdfCanvas,
+      inkCanvas,
+      badge,
+      starRail,
+      aspect: this.defaultAspect,
+      cssW,
+      cssH,
+      pxW: 0,
+      pxH: 0,
+      dpr: 1,
+      rendered: false,
+      renderedZoom: 0,
+      renderingZoom: 0,
+      renderTask: null,
+      renderChain: Promise.resolve(),
+      renderToken: 0,
+      activeRenderPromise: null,
+      strokes: [],
+    };
+
+    this._bindInkCanvasEvents(slot);
+    return slot;
+  }
+
+  setStarsList(stars) {
+    this.starsByPage.clear();
+    for (const s of stars || []) {
+      if (s.docId !== this.docId) continue;
+      if (!this.starsByPage.has(s.page)) this.starsByPage.set(s.page, []);
+      this.starsByPage.get(s.page).push(s);
+    }
+    // Görünür slotların yıldızlarını yenile
+    for (const pageNum of this.renderedPages) {
+      this._renderStarsForSlot(this.slots[pageNum]);
+    }
+  }
+
+  _renderStarsForSlot(slot) {
+    if (!slot) return;
+    slot.starRail.innerHTML = '';
+    const list = this.starsByPage.get(slot.pageNum) || [];
+    for (const star of list) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = 'star-pin';
+      btn.textContent = '⭐';
+      btn.title = new Date(star.epochMs).toLocaleTimeString('tr-TR');
+      btn.style.top = `${Math.min(92, Math.max(8, (star.yNorm || 0.2) * 100))}%`;
+      btn.addEventListener('click', (ev) => {
+        ev.stopPropagation();
+        this.onStarClick(star);
+      });
+      slot.starRail.appendChild(btn);
+    }
+  }
+
+  _findCurrentPageFromScroll() {
+    if (this.numPages <= 1) return 1;
+    const midY = this.viewportEl.scrollTop + this.viewportEl.clientHeight * 0.45;
+
+    // İkili arama (500+ sayfada hızlı)
+    let lo = 1;
+    let hi = this.numPages;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      const slot = this.slots[mid];
+      if (!slot) break;
+      const bottom = slot.el.offsetTop + slot.el.offsetHeight;
+      if (bottom < midY) lo = mid + 1;
+      else hi = mid;
+    }
+    return Math.min(this.numPages, Math.max(1, lo));
+  }
+
+  async updateVisiblePages() {
+    const cur = this._findCurrentPageFromScroll();
+    if (cur !== this.currentPage) {
+      this.currentPage = cur;
+      this.onPageChange(this.currentPage, this.numPages);
+    }
+
+    const wanted = new Set();
+    for (let p = cur - 1; p <= cur + 1; p++) {
+      if (p >= 1 && p <= this.numPages) wanted.add(p);
+    }
+
+    // Görünümden çıkan sayfaların tuvallerini sıfırla (çizimi bitmemiş olanlar dahil)
+    for (const p of Array.from(new Set([...this.renderedPages, ...this.allocatedPages]))) {
+      if (!wanted.has(p)) {
+        this._releaseSlot(p);
+      }
+    }
+
+    // Önce aktif sayfa, sonra komşuları (±1) çiz
+    const order = [cur, cur + 1, cur - 1].filter((p) => wanted.has(p));
+    for (const p of order) {
+      await this._renderSlot(p);
+    }
+  }
+
+  _releaseSlot(pageNum) {
+    const slot = this.slots[pageNum];
+    if (!slot) return;
+    slot.renderToken += 1;
+    slot.renderingZoom = 0;
+    slot.activeRenderPromise = null;
+    if (slot.renderTask) {
+      try {
+        slot.renderTask.cancel();
+      } catch (_) {}
+      slot.renderTask = null;
+    }
+    slot.pdfCanvas.width = 0;
+    slot.pdfCanvas.height = 0;
+    slot.inkCanvas.width = 0;
+    slot.inkCanvas.height = 0;
+    slot.pxW = 0;
+    slot.pxH = 0;
+    slot.rendered = false;
+    slot.renderedZoom = 0;
+    slot.strokes = [];
+    this.renderedPages.delete(pageNum);
+    this.allocatedPages.delete(pageNum);
+  }
+
+  async _renderSlot(pageNum) {
+    const slot = this.slots[pageNum];
+    if (!slot) return false;
+
+    // Aynı zoomda zaten çiziliyse geç
+    if (
+      slot.rendered &&
+      slot.renderedZoom === this.zoom &&
+      slot.pdfCanvas.width > 0 &&
+      !slot.activeRenderPromise
+    ) {
+      this._renderStarsForSlot(slot);
+      return true;
+    }
+
+    // Aynı zoom için aktif çizim zaten sürüyorsa iptal etmek yerine onu bekle
+    if (slot.activeRenderPromise && slot.renderingZoom === this.zoom) {
+      return slot.activeRenderPromise;
+    }
+
+    const myToken = ++slot.renderToken;
+    const targetZoom = this.zoom;
+    slot.renderingZoom = targetZoom;
+
+    if (slot.renderTask) {
+      try {
+        slot.renderTask.cancel();
+      } catch (_) {}
+    }
+
+    const prevChain = slot.renderChain;
+    const run = async () => {
+      await prevChain.catch(() => {});
+      if (slot.renderToken !== myToken) return false;
+
+      let pdfPage = null;
+      if (this.pdfDoc) {
+        try {
+          pdfPage = await this.pdfDoc.getPage(pageNum);
+          if (slot.renderToken !== myToken) return false;
+          const vp1 = pdfPage.getViewport({ scale: 1 });
+          slot.aspect = vp1.height / vp1.width;
+        } catch (err) {
+          return false;
+        }
+      }
+
+      const cssW = Math.round(this.basePageWidth * targetZoom);
+      const cssH = Math.round(cssW * slot.aspect);
+      slot.cssW = cssW;
+      slot.cssH = cssH;
+      slot.el.style.width = `${cssW}px`;
+      slot.el.style.height = `${cssH}px`;
+      slot.badge.textContent = `${pageNum} / ${this.numPages}`;
+
+      const { dpr, pxW, pxH } = this._calcCanvasSize(cssW, cssH);
+      slot.dpr = dpr;
+      slot.pxW = pxW;
+      slot.pxH = pxH;
+
+      // PDF / Boş sayfa tuvalini hazırla
+      this.allocatedPages.add(pageNum);
+      slot.pdfCanvas.width = pxW;
+      slot.pdfCanvas.height = pxH;
+      const pdfCtx = slot.pdfCanvas.getContext('2d', { alpha: false });
+
+      if (pdfPage) {
+        const vp1 = pdfPage.getViewport({ scale: 1 });
+        const scale = pxW / vp1.width;
+        const viewport = pdfPage.getViewport({ scale });
+        pdfCtx.fillStyle = '#ffffff';
+        pdfCtx.fillRect(0, 0, pxW, pxH);
+
+        const renderTask = pdfPage.render({ canvasContext: pdfCtx, viewport });
+        slot.renderTask = renderTask;
+        try {
+          await renderTask.promise;
+        } catch (err) {
+          if (err && err.name === 'RenderingCancelledException') return false;
+          throw err;
+        } finally {
+          if (slot.renderTask === renderTask) slot.renderTask = null;
+        }
+      } else {
+        // Boş sayfa arka planı (hafif noktalı defter görünümü)
+        pdfCtx.fillStyle = '#ffffff';
+        pdfCtx.fillRect(0, 0, pxW, pxH);
+        pdfCtx.fillStyle = '#cbd5e1';
+        const step = Math.round(28 * dpr * targetZoom);
+        if (step >= 12) {
+          const dotR = Math.max(1, dpr * 0.7);
+          for (let y = step; y < pxH; y += step) {
+            for (let x = step; x < pxW; x += step) {
+              pdfCtx.fillRect(x, y, dotR, dotR);
+            }
+          }
+        }
+      }
+
+      if (slot.renderToken !== myToken) return false;
+
+      // Kalem tuvali ve kayıtlı çizgiler
+      slot.inkCanvas.width = pxW;
+      slot.inkCanvas.height = pxH;
+      try {
+        const strokes = await getStrokesByPage(this.docId, pageNum);
+        if (slot.renderToken !== myToken) return false;
+        slot.strokes = strokes || [];
+      } catch (_) {
+        if (slot.renderToken !== myToken) return false;
+        slot.strokes = [];
+      }
+      const inkCtx = slot.inkCanvas.getContext('2d');
+      redrawAllStrokes(inkCtx, slot.strokes, pxW, pxH);
+
+      this._renderStarsForSlot(slot);
+      slot.rendered = true;
+      slot.renderedZoom = targetZoom;
+      this.renderedPages.add(pageNum);
+      return true;
+    };
+
+    const nextPromise = run().finally(() => {
+      if (slot.renderToken === myToken) {
+        slot.activeRenderPromise = null;
+        slot.renderingZoom = 0;
+      } else if (!this.allocatedPages.has(pageNum)) {
+        slot.pdfCanvas.width = 0;
+        slot.pdfCanvas.height = 0;
+        slot.inkCanvas.width = 0;
+        slot.inkCanvas.height = 0;
+      }
+    });
+
+    slot.activeRenderPromise = nextPromise;
+    slot.renderChain = nextPromise.catch(() => {});
+    return nextPromise;
+  }
+
+  async jumpToPage(targetPage) {
+    const p = Math.min(this.numPages, Math.max(1, Math.floor(Number(targetPage) || 1)));
+    const slot = this.slots[p];
+    if (!slot) return;
+
+    const fromPage = this.currentPage;
+    const t0 = performance.now();
+
+    this.viewportEl.scrollTop = Math.max(0, slot.el.offsetTop - 12);
+    this.currentPage = p;
+    this.onPageChange(p, this.numPages);
+
+    // Görünümden çıkanları boşalt, hedef sayfayı hemen çiz
+    const wanted = new Set([p - 1, p, p + 1].filter((n) => n >= 1 && n <= this.numPages));
+    for (const oldP of Array.from(new Set([...this.renderedPages, ...this.allocatedPages]))) {
+      if (!wanted.has(oldP)) this._releaseSlot(oldP);
+    }
+
+    const completed = await this._renderSlot(p);
+    const jumpMs = Math.round((performance.now() - t0) * 10) / 10;
+
+    if (completed && fromPage !== p) {
+      this.metrics.recordPdfJump(fromPage, p, jumpMs);
+      this.onPdfTiming(`Sayfa ${fromPage}→${p}: ${jumpMs} ms`);
+    }
+
+    // Komşuları arka planda çiz
+    for (const n of [p + 1, p - 1]) {
+      if (wanted.has(n)) this._renderSlot(n).catch(() => {});
+    }
+  }
+
+  async setZoom(newZoom, focalClientX = null, focalClientY = null) {
+    const clamped = Math.min(3.0, Math.max(0.5, Math.round(newZoom * 100) / 100));
+    if (clamped === this.zoom) return;
+
+    const oldZoom = this.zoom;
+    const ratio = clamped / oldZoom;
+
+    const rect = this.viewportEl.getBoundingClientRect();
+    const fx = focalClientX != null ? focalClientX - rect.left : rect.width * 0.5;
+    const fy = focalClientY != null ? focalClientY - rect.top : rect.height * 0.5;
+    const prevScrollLeft = this.viewportEl.scrollLeft;
+    const prevScrollTop = this.viewportEl.scrollTop;
+
+    this.zoom = clamped;
+    this.onZoomChange(this.zoom);
+
+    for (let i = 1; i <= this.numPages; i++) {
+      const slot = this.slots[i];
+      if (!slot) continue;
+      slot.cssW = Math.round(this.basePageWidth * this.zoom);
+      slot.cssH = Math.round(slot.cssW * slot.aspect);
+      slot.el.style.width = `${slot.cssW}px`;
+      slot.el.style.height = `${slot.cssH}px`;
+      slot.renderedZoom = 0;
+    }
+
+    this.viewportEl.scrollLeft = Math.max(0, (prevScrollLeft + fx) * ratio - fx);
+    this.viewportEl.scrollTop = Math.max(0, (prevScrollTop + fy) * ratio - fy);
+
+    await this.updateVisiblePages();
+  }
+
+  async undoLastStrokeOnCurrentPage() {
+    const slot = this.slots[this.currentPage];
+    if (!slot || !slot.strokes || slot.strokes.length === 0) {
+      this.onToast('Bu sayfada geri alınacak çizgi yok');
+      return;
+    }
+    const removed = slot.strokes.pop();
+    const ctx = slot.inkCanvas.getContext('2d');
+    if (slot.pxW > 0 && slot.pxH > 0) {
+      redrawAllStrokes(ctx, slot.strokes, slot.pxW, slot.pxH);
+    }
+    try {
+      await deleteStroke(removed.id);
+      this.onSaveState('Kaydedildi (geri alındı)');
+    } catch (err) {
+      this.onSaveState('Silme hatası', true);
+    }
+  }
+
+  async clearCurrentPageStrokes() {
+    const slot = this.slots[this.currentPage];
+    if (!slot) return;
+    slot.strokes = [];
+    if (slot.pxW > 0 && slot.pxH > 0) {
+      slot.inkCanvas.getContext('2d').clearRect(0, 0, slot.pxW, slot.pxH);
+    }
+    await clearStrokesByPage(this.docId, this.currentPage);
+    this.onSaveState('Sayfa temizlendi');
+  }
+
+  // --- Kalem Girişi (D1) ---
+  _isPenAllowed(ev) {
+    if (ev.pointerType === 'pen') return true;
+    if (this.allowMouseDraw && ev.pointerType === 'mouse' && ev.button === 0 && !this.listenMode) {
+      this.metrics.d1.mouseFallbackUsed = true;
+      return true;
+    }
+    return false;
+  }
+
+  _eventToNormPoint(ev, slot) {
+    const rect = slot.inkCanvas.getBoundingClientRect();
+    const x = Math.min(1, Math.max(0, (ev.clientX - rect.left) / rect.width));
+    const y = Math.min(1, Math.max(0, (ev.clientY - rect.top) / rect.height));
+    const pressure = typeof ev.pressure === 'number' && ev.pressure > 0 ? ev.pressure : 0.5;
+    return [x, y, pressure, Date.now()];
+  }
+
+  _bindInkCanvasEvents(slot) {
+    const canvas = slot.inkCanvas;
+
+    canvas.addEventListener('pointerdown', (ev) => {
+      // Dinle modunda tek dokunuşla çizginin sesine git
+      if (this.listenMode && ev.pointerType !== 'pen') {
+        ev.preventDefault();
+        this._handleStrokeTapLookup(ev, slot);
+        return;
+      }
+
+      if (!this._isPenAllowed(ev)) return;
+
+      ev.preventDefault();
+      ev.stopPropagation();
+
+      // Avuç içi veya önceki yarım kalmış çizim varsa temizle
+      if (this.activeStroke) {
+        this._finishActiveStroke(false);
+      }
+
+      this._cancelTouchGestures();
+      this.brokenMoveFlag = false;
+      this.lastActiveDrawRafTs = null;
+
+      try {
+        canvas.setPointerCapture(ev.pointerId);
+      } catch (_) {}
+
+      const useFreehand = this.inkMode === 'perfect-freehand' && isFreehandAvailable();
+      const modeUsed = useFreehand ? 'perfect-freehand' : 'raw';
+      this.metrics.d1.modesUsed.add(modeUsed);
+
+      const pt = this._eventToNormPoint(ev, slot);
+      this.activeStroke = {
+        id: `str-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        docId: this.docId,
+        page: slot.pageNum,
+        slot,
+        pointerId: ev.pointerId,
+        color: this.penColor,
+        size: this.penSize,
+        mode: modeUsed,
+        createdAt: pt[3],
+        startEpochMs: pt[3],
+        endEpochMs: pt[3],
+        points: [pt],
+        renderedRawIdx: 0,
+      };
+
+      if (modeUsed === 'perfect-freehand') {
+        this.liveCanvas.width = slot.pxW;
+        this.liveCanvas.height = slot.pxH;
+        slot.el.appendChild(this.liveCanvas);
+      }
+
+      this._queueRenderAndMeasure(normalizeEventTimeStamp(ev));
+    });
+
+    canvas.addEventListener('pointermove', (ev) => {
+      // pointerdown olmadan kalem hareketi geldiyse kopan çizgi olarak say
+      if (!this.activeStroke) {
+        if (ev.pointerType === 'pen' && (ev.buttons > 0 || ev.pressure > 0)) {
+          if (!this.brokenMoveFlag) {
+            this.brokenMoveFlag = true;
+            this.metrics.d1.moveWithoutDown += 1;
+            this.onLatencyUpdate();
+          }
+        } else if (ev.pointerType === 'pen' && ev.buttons === 0) {
+          this.brokenMoveFlag = false;
+        }
+        return;
+      }
+
+      if (ev.pointerId !== this.activeStroke.pointerId) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+
+      const coalesced =
+        typeof ev.getCoalescedEvents === 'function' ? ev.getCoalescedEvents() : null;
+      const list = coalesced && coalesced.length > 0 ? coalesced : [ev];
+      if (coalesced && coalesced.length > 1) {
+        this.metrics.d1.coalescedMultiCount += 1;
+      }
+
+      const earliestTs = normalizeEventTimeStamp(list[0]);
+      for (let i = 0; i < list.length; i++) {
+        const pt = this._eventToNormPoint(list[i], this.activeStroke.slot);
+        this.activeStroke.points.push(pt);
+        this.activeStroke.endEpochMs = pt[3];
+      }
+
+      this._queueRenderAndMeasure(earliestTs);
+    });
+
+    canvas.addEventListener('pointerup', (ev) => {
+      if (ev.pointerType === 'pen') this.brokenMoveFlag = false;
+      if (!this.activeStroke || ev.pointerId !== this.activeStroke.pointerId) return;
+      ev.preventDefault();
+      ev.stopPropagation();
+      this._finishActiveStroke(false);
+    });
+
+    canvas.addEventListener('pointercancel', (ev) => {
+      if (ev.pointerType === 'pen') {
+        this.metrics.d1.pointerCancelCount += 1;
+        this.onLatencyUpdate();
+      }
+      if (!this.activeStroke || ev.pointerId !== this.activeStroke.pointerId) return;
+      this._finishActiveStroke(true);
+    });
+  }
+
+  _queueRenderAndMeasure(eventTs) {
+    if (this.pendingLatencyTs === null || eventTs < this.pendingLatencyTs) {
+      this.pendingLatencyTs = eventTs;
+    }
+    if (this.drawRafId !== null) return;
+
+    this.drawRafId = requestAnimationFrame((rafTs) => {
+      this.drawRafId = null;
+
+      if (this.lastActiveDrawRafTs !== null) {
+        this.metrics.recordActiveFrameDelta(rafTs - this.lastActiveDrawRafTs);
+      }
+      this.lastActiveDrawRafTs = rafTs;
+
+      this._paintActiveStrokeFrame();
+
+      if (this.pendingLatencyTs !== null) {
+        const dt = performance.now() - this.pendingLatencyTs;
+        this.metrics.recordLatencyMs(Math.max(0, dt));
+        this.pendingLatencyTs = null;
+        this.onLatencyUpdate();
+      }
+    });
+  }
+
+  _paintActiveStrokeFrame() {
+    const st = this.activeStroke;
+    if (!st) return;
+    const slot = st.slot;
+    if (!slot || slot.pxW <= 0 || slot.pxH <= 0) return;
+
+    if (st.mode === 'perfect-freehand' && isFreehandAvailable()) {
+      const ctx = this.liveCanvas.getContext('2d');
+      ctx.clearRect(0, 0, this.liveCanvas.width, this.liveCanvas.height);
+      drawStroke(ctx, st, slot.pxW, slot.pxH);
+    } else {
+      const ctx = slot.inkCanvas.getContext('2d');
+      const pts = st.points;
+      if (pts.length === 1 && st.renderedRawIdx === 0) {
+        drawStroke(ctx, st, slot.pxW, slot.pxH);
+      } else {
+        for (let i = Math.max(1, st.renderedRawIdx + 1); i < pts.length; i++) {
+          drawRawSegment(ctx, pts[i - 1], pts[i], st.color, st.size, slot.pxW, slot.pxH);
+        }
+        st.renderedRawIdx = pts.length - 1;
+      }
+    }
+  }
+
+  async _finishActiveStroke(wasCanceled) {
+    const st = this.activeStroke;
+    if (!st) return;
+    this.activeStroke = null;
+    this.pendingLatencyTs = null;
+    this.lastActiveDrawRafTs = null;
+    if (this.drawRafId !== null) {
+      cancelAnimationFrame(this.drawRafId);
+      this.drawRafId = null;
+    }
+
+    const slot = st.slot;
+    try {
+      slot.inkCanvas.releasePointerCapture(st.pointerId);
+    } catch (_) {}
+
+    // Son kalan noktaları işle ve kalıcı tuvale aktar
+    if (st.mode === 'perfect-freehand' && isFreehandAvailable()) {
+      const inkCtx = slot.inkCanvas.getContext('2d');
+      drawStroke(inkCtx, st, slot.pxW, slot.pxH);
+      this.liveCanvas.width = 0;
+      this.liveCanvas.height = 0;
+      if (this.liveCanvas.parentElement) {
+        this.liveCanvas.parentElement.removeChild(this.liveCanvas);
+      }
+    } else {
+      const inkCtx = slot.inkCanvas.getContext('2d');
+      const pts = st.points;
+      for (let i = Math.max(1, st.renderedRawIdx + 1); i < pts.length; i++) {
+        drawRawSegment(inkCtx, pts[i - 1], pts[i], st.color, st.size, slot.pxW, slot.pxH);
+      }
+    }
+
+    const record = {
+      id: st.id,
+      docId: st.docId,
+      page: st.page,
+      color: st.color,
+      size: st.size,
+      mode: st.mode,
+      createdAt: st.createdAt,
+      startEpochMs: st.startEpochMs,
+      endEpochMs: st.endEpochMs,
+      points: st.points,
+    };
+
+    slot.strokes.push(record);
+    this.metrics.d1.strokesCompleted += 1;
+    this.metrics.d1.pointsRecorded += record.points.length;
+    this.onLatencyUpdate();
+
+    this.onSaveState('Kaydediliyor...');
+    try {
+      await saveStroke(record);
+      this.onSaveState(wasCanceled ? 'Kaydedildi (iptal sonrası)' : 'Kaydedildi');
+    } catch (err) {
+      this.onSaveState('Kayıt hatası!', true);
+    }
+  }
+
+  // --- Dokunarak Çizgiden Sese Gitme ---
+  _handleStrokeTapLookup(ev, slot) {
+    if (!slot) return;
+    const rect = slot.inkCanvas.getBoundingClientRect();
+    const xNorm = (ev.clientX - rect.left) / rect.width;
+    const yNorm = (ev.clientY - rect.top) / rect.height;
+
+    this._showTapRipple(slot, ev.clientX - rect.left, ev.clientY - rect.top);
+    const hit = findClosestStroke(slot.strokes, xNorm, yNorm, rect.width, rect.height, 30);
+    if (!hit) {
+      this.onToast('Yakında çizgi bulunamadı');
+      return;
+    }
+    this.onStrokeAudioSeek(hit.pointEpochMs, slot.pageNum, hit.stroke);
+  }
+
+  _showTapRipple(slot, xCss, yCss) {
+    const r = document.createElement('div');
+    r.className = 'tap-ripple';
+    r.style.left = `${xCss}px`;
+    r.style.top = `${yCss}px`;
+    slot.el.appendChild(r);
+    setTimeout(() => r.remove(), 600);
+  }
+
+  // --- Parmakla Kaydırma, Atalet, Çimdikle Yakınlaştırma & Uzun Basma ---
+  _cancelTouchGestures() {
+    this.touches.clear();
+    if (this.longPressTimer) {
+      clearTimeout(this.longPressTimer);
+      this.longPressTimer = null;
+    }
+    if (this.pinchState) {
+      this.pagesContainerEl.style.transform = '';
+      this.pinchState = null;
+    }
+    if (this.inertiaRafId) {
+      cancelAnimationFrame(this.inertiaRafId);
+      this.inertiaRafId = null;
+    }
+  }
+
+  _bindViewportEvents() {
+    const vp = this.viewportEl;
+
+    // iPad Safari büyüteç / metin seçimi / Scribble engelleme
+    vp.addEventListener(
+      'touchstart',
+      (ev) => {
+        if (ev.target && ev.target.closest && ev.target.closest('.star-pin')) return;
+        ev.preventDefault();
+      },
+      { passive: false }
+    );
+    vp.addEventListener('contextmenu', (ev) => ev.preventDefault());
+    vp.addEventListener('selectstart', (ev) => ev.preventDefault());
+    vp.addEventListener('gesturestart', (ev) => ev.preventDefault());
+
+    // Kaydırma değiştikçe yalnız görünür ±1 sayfaları güncelle
+    vp.addEventListener('scroll', () => {
+      if (this.scrollUpdateRaf !== null) return;
+      this.scrollUpdateRaf = requestAnimationFrame(() => {
+        this.scrollUpdateRaf = null;
+        this.updateVisiblePages();
+      });
+    });
+
+    // Parmak (touch) pointer olayları: 1 parmak kaydırır/uzun basar, 2 parmak yakınlaştırır
+    vp.addEventListener('pointerdown', (ev) => {
+      if (ev.pointerType !== 'touch') return;
+      if (this.activeStroke) return; // Kalem çiziyorken avuç içi reddi
+      if (ev.target && ev.target.closest && ev.target.closest('.star-pin')) return;
+
+      if (this.inertiaRafId) {
+        cancelAnimationFrame(this.inertiaRafId);
+        this.inertiaRafId = null;
+      }
+
+      const slotEl = ev.target && ev.target.closest ? ev.target.closest('.page-slot') : null;
+      const pageNum = slotEl ? Number(slotEl.dataset.page) : null;
+
+      this.touches.set(ev.pointerId, {
+        x: ev.clientX,
+        y: ev.clientY,
+        startX: ev.clientX,
+        startY: ev.clientY,
+        moved: false,
+        pageNum,
+        clientX: ev.clientX,
+        clientY: ev.clientY,
+      });
+
+      this.scrollVelocity = { vx: 0, vy: 0, lastTs: performance.now() };
+
+      if (this.touches.size === 1 && !this.listenMode && pageNum) {
+        const slot = this.slots[pageNum];
+        const snapX = ev.clientX;
+        const snapY = ev.clientY;
+        this.longPressTimer = setTimeout(() => {
+          this.longPressTimer = null;
+          if (this.touches.size === 1 && !this.activeStroke) {
+            const t = this.touches.values().next().value;
+            if (t && !t.moved) {
+              this._handleStrokeTapLookup({ clientX: snapX, clientY: snapY }, slot);
+              t.moved = true; // Bırakınca fazladan işlem yapmasın
+            }
+          }
+        }, 500);
+      } else if (this.touches.size === 2) {
+        if (this.longPressTimer) {
+          clearTimeout(this.longPressTimer);
+          this.longPressTimer = null;
+        }
+        const pts = Array.from(this.touches.values());
+        const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
+        this.pinchState = {
+          startDist: dist,
+          startZoom: this.zoom,
+          currentScale: 1,
+          midX: (pts[0].x + pts[1].x) * 0.5,
+          midY: (pts[0].y + pts[1].y) * 0.5,
+        };
+      }
+    });
+
+    vp.addEventListener('pointermove', (ev) => {
+      if (ev.pointerType !== 'touch') return;
+      if (this.activeStroke) return;
+      const rec = this.touches.get(ev.pointerId);
+      if (!rec) return;
+
+      const dx = ev.clientX - rec.x;
+      const dy = ev.clientY - rec.y;
+      rec.x = ev.clientX;
+      rec.y = ev.clientY;
+
+      if (!rec.moved && Math.hypot(ev.clientX - rec.startX, ev.clientY - rec.startY) > 7) {
+        rec.moved = true;
+        if (this.longPressTimer) {
+          clearTimeout(this.longPressTimer);
+          this.longPressTimer = null;
+        }
+      }
+
+      if (this.touches.size === 2 && this.pinchState) {
+        const pts = Array.from(this.touches.values());
+        const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
+        const scale = Math.min(3 / this.pinchState.startZoom, Math.max(0.5 / this.pinchState.startZoom, dist / this.pinchState.startDist));
+        this.pinchState.currentScale = scale;
+        this.pagesContainerEl.style.transform = `scale(${scale})`;
+      } else if (this.touches.size === 1 && rec.moved) {
+        vp.scrollLeft -= dx;
+        vp.scrollTop -= dy;
+        const now = performance.now();
+        const dt = Math.max(1, now - this.scrollVelocity.lastTs);
+        this.scrollVelocity.vx = (-dx / dt) * 16;
+        this.scrollVelocity.vy = (-dy / dt) * 16;
+        this.scrollVelocity.lastTs = now;
+      }
+    });
+
+    const onTouchEnd = (ev) => {
+      if (ev.pointerType !== 'touch') return;
+      const rec = this.touches.get(ev.pointerId);
+      this.touches.delete(ev.pointerId);
+
+      if (this.longPressTimer) {
+        clearTimeout(this.longPressTimer);
+        this.longPressTimer = null;
+      }
+
+      if (this.pinchState && this.touches.size < 2) {
+        const targetZoom = this.pinchState.startZoom * this.pinchState.currentScale;
+        const { midX, midY } = this.pinchState;
+        this.pagesContainerEl.style.transform = '';
+        this.pinchState = null;
+        this.setZoom(targetZoom, midX, midY);
+        return;
+      }
+
+      // 1 parmak kaydırma bittiğinde hafif atalet uygula
+      if (rec && rec.moved && this.touches.size === 0) {
+        let { vx, vy } = this.scrollVelocity;
+        if (Math.abs(vx) > 1.5 || Math.abs(vy) > 1.5) {
+          const glide = () => {
+            vp.scrollLeft += vx;
+            vp.scrollTop += vy;
+            vx *= 0.92;
+            vy *= 0.92;
+            if (Math.abs(vx) > 0.4 || Math.abs(vy) > 0.4) {
+              this.inertiaRafId = requestAnimationFrame(glide);
+            } else {
+              this.inertiaRafId = null;
+            }
+          };
+          this.inertiaRafId = requestAnimationFrame(glide);
+        }
+      }
+    };
+
+    vp.addEventListener('pointerup', onTouchEnd);
+    vp.addEventListener('pointercancel', onTouchEnd);
+
+    // Ekran döndürmede taban genişliğini güncelle
+    window.addEventListener('resize', () => {
+      const nextBase = this._computeBaseWidth();
+      if (Math.abs(nextBase - this.basePageWidth) > 40) {
+        this.basePageWidth = nextBase;
+        for (let i = 1; i <= this.numPages; i++) {
+          const slot = this.slots[i];
+          if (!slot) continue;
+          slot.cssW = Math.round(this.basePageWidth * this.zoom);
+          slot.cssH = Math.round(slot.cssW * slot.aspect);
+          slot.el.style.width = `${slot.cssW}px`;
+          slot.el.style.height = `${slot.cssH}px`;
+          slot.renderedZoom = 0;
+        }
+        this.updateVisiblePages();
+      }
+    });
+  }
+}
