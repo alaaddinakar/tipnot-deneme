@@ -967,6 +967,23 @@ async function transcribeSingleItem(item, { shortTest = false, signal } = {}) {
     const parsedLines = parseTranscriptTextToLines(text, item);
     state.transcriptLines.push(...parsedLines);
 
+    // Kesik veya boş döküm başarılı sayılırsa süresi hata oranını haksız yere düşürür.
+    const finish = data?.candidates?.[0]?.finishReason || data?.promptFeedback?.blockReason || 'yanıtta aday yok';
+    if (finish !== 'STOP' || !text) {
+      return {
+        fileName: item.file.name,
+        shortTest,
+        durationSec,
+        requestBytes: bodyBytes,
+        latencyMs,
+        httpStatus: res.status,
+        ok: false,
+        usage,
+        lineCount: parsedLines.length,
+        error: `Döküm eksik veya boş (${finish}).`
+      };
+    }
+
     return {
       fileName: item.file.name,
       shortTest,
@@ -1375,7 +1392,7 @@ function downloadResultsJson() {
   document.body.appendChild(a);
   a.click();
   a.remove();
-  URL.revokeObjectURL(url);
+  setTimeout(() => URL.revokeObjectURL(url), 60000); // hemen iptal edilirse iOS indirmeyi kaçırabilir
   $('jsonExportStatus').textContent = `JSON indirildi (${fmtBytes(blob.size)}). Anahtar ve jeton hariç tutuldu.`;
 }
 
