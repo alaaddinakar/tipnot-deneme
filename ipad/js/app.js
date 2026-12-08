@@ -385,6 +385,8 @@ const viewer = new DocumentViewer({
   onSaveState(text, isErr = false) {
     const kind = isErr ? 'pill-err' : text.includes('Kaydediliyor') ? 'pill-warn' : 'pill-ok';
     setPill(dom.badgeSaveState, text, kind);
+    // Rozet kapalı menüde kalıyor; hata görünür olmalı.
+    if (isErr) this.onToast(`${text} Not kaydedilemedi, uygulamayı kapatma.`);
   },
   onDocChange(title) {
     dom.docTabTitle.textContent = title || 'Boş Not';

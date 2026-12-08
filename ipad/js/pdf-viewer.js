@@ -98,6 +98,14 @@ export class DocumentViewer {
     this.historyByPage = new Map(); // pageNum -> { undo: [], redo: [] }
     this._visibleUpdateSeq = 0;
     this._strokeIoChain = Promise.resolve();
+    this.unsavedStrokes = new Map(); // shortcut: yalnız bellekte, uygulama kapanınca gider; Aşama 1'de yeniden deneme kuyruğu
+    // Ekran kilitlenir veya uygulama kapanırken yarım çizgi/silme kaydedilsin.
+    const flush = () => {
+      if (this.activeStroke) this._finishActiveStroke(true);
+      if (this.activeEraser) this._finishActiveEraser();
+    };
+    document.addEventListener('visibilitychange', () => document.hidden && flush());
+    window.addEventListener('pagehide', flush);
 
     // Tek ortak canlı çizim tuvali (desynchronized context ile düşük gecikme)
     this.liveCanvas = document.createElement('canvas');
@@ -160,8 +168,7 @@ export class DocumentViewer {
 
   getHistoryState() {
     const h = this.historyByPage.get(this.currentPage);
-    const slot = this.slots[this.currentPage];
-    const hasUndo = Boolean((h && h.undo.length > 0) || (slot && slot.strokes && slot.strokes.length > 0));
+    const hasUndo = Boolean(h && h.undo.length > 0);
     const hasRedo = Boolean(h && h.redo.length > 0);
     return { canUndo: hasUndo, canRedo: hasRedo };
   }
@@ -178,7 +185,7 @@ export class DocumentViewer {
     let savedCount = 1;
     try {
       const v = await getMeta('blankPageCount');
-      if (typeof v === 'number' && v >= 1 && v <= 200) savedCount = v;
+      if (Number.isInteger(v) && v >= 1) savedCount = v;
     } catch (_) {}
 
     this.numPages = savedCount;
@@ -717,10 +724,18 @@ export class DocumentViewer {
       slot.hlCtx = null;
 
       try {
-        await this._strokeIoChain.catch(() => {});
-        if (slot.renderToken !== myToken) return false;
-        const strokes = await getStrokesByPage(this.docId, pageNum);
-        if (slot.renderToken !== myToken) return false;
+        let chain;
+        let strokes;
+        // Okuma sürerken yeni yazma/silme sıraya girdiyse yeniden oku.
+        do {
+          chain = this._strokeIoChain;
+          await chain;
+          strokes = await getStrokesByPage(this.docId, pageNum);
+          if (slot.renderToken !== myToken) return false;
+        } while (chain !== this._strokeIoChain);
+        for (const u of this.unsavedStrokes.values()) {
+          if (u.docId === this.docId && u.page === pageNum) strokes.push(u);
+        }
         slot.strokes = (strokes || []).sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
       } catch (_) {
         if (slot.renderToken !== myToken) return false;
@@ -830,16 +845,11 @@ export class DocumentViewer {
     if (!slot) return;
     const hist = this._getPageHistory(this.currentPage);
 
-    let action = hist.undo.pop();
+    const action = hist.undo.pop();
     if (!action) {
-      // Önceki oturumdan kalan çizgiler için yedek geri alma
-      if (!slot.strokes || slot.strokes.length === 0) {
-        this.onToast('Bu sayfada geri alınacak işlem yok');
-        this._emitHistoryChange();
-        return;
-      }
-      const last = slot.strokes[slot.strokes.length - 1];
-      action = { type: 'add', stroke: last };
+      this.onToast('Bu sayfada geri alınacak işlem yok');
+      this._emitHistoryChange();
+      return;
     }
 
     if (action.type === 'add') {
@@ -922,13 +932,19 @@ export class DocumentViewer {
   }
 
   async clearCurrentPageStrokes() {
-    const slot = this.slots[this.currentPage];
+    const page = this.currentPage;
+    const docId = this.docId;
+    const slot = this.slots[page];
     if (!slot) return;
+    if (slot.strokes.length > 0) {
+      const hist = this._getPageHistory(page);
+      hist.undo.push({ type: 'erase', strokes: slot.strokes });
+      hist.redo = [];
+    }
     slot.strokes = [];
-    this.historyByPage.delete(this.currentPage);
     this._redrawSlotStrokes(slot);
     this._emitHistoryChange();
-    await this._enqueueStrokeIo(() => clearStrokesByPage(this.docId, this.currentPage));
+    await this._enqueueStrokeIo(() => clearStrokesByPage(docId, page));
     this.onSaveState('Sayfa temizlendi');
   }
 
@@ -1308,6 +1324,7 @@ export class DocumentViewer {
       await this._enqueueStrokeIo(() => saveStroke(record));
       this.onSaveState(wasCanceled ? 'Kaydedildi (iptal sonrası)' : 'Kaydedildi');
     } catch (err) {
+      this.unsavedStrokes.set(record.id, record);
       this.onSaveState('Kayıt hatası!', true);
     }
   }
