@@ -91,7 +91,7 @@ function getSecretValues() {
   rememberSecret($('d4ClientId')?.value);
   rememberSecret($('d4ProjectId')?.value);
   rememberSecret($('d5ApiKey')?.value);
-  returnArray.from(state.knownSecrets).sort((a, b) => b.length - a.length);
+  return Array.from(state.knownSecrets).sort((a, b) => b.length - a.length);
 }
 
 function redactSecrets(input) {
