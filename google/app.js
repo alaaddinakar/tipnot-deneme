@@ -383,6 +383,16 @@ function trimTrailingSlash(url) {
   return url.trim().replace(/\/+$/, '');
 }
 
+// Jeton/anahtar yalnız https://*.googleapis.com'a gider; düzenlenebilir taban adresle başka sunucuya sızmasın.
+function googleApiUrl(url) {
+  let u;
+  try { u = new URL(url); } catch { throw new Error(`Geçersiz adres: ${url}`); }
+  if (u.protocol !== 'https:' || !u.hostname.endsWith('.googleapis.com') || u.username || u.password) {
+    throw new Error(`Güvenlik: yalnız https://*.googleapis.com adreslerine istek gönderilir (${u.origin}).`);
+  }
+  return u.href;
+}
+
 async function runD4CorsTest() {
   const base = trimTrailingSlash($('d4ApiBase').value);
   if (!base) {
@@ -393,7 +403,7 @@ async function runD4CorsTest() {
   const t0 = performance.now();
   logD4(`CORS ön testi başlıyor: GET ${url}`);
   try {
-    const res = await fetch(url, {
+    const res = await fetch(googleApiUrl(url), {
       method: 'GET',
       headers: buildD4Headers()
     });
@@ -425,7 +435,7 @@ async function runCreateNotebook() {
   const t0 = performance.now();
   logD4(`Defter oluşturuluyor: "${title}"`);
   try {
-    const res = await fetch(url, {
+    const res = await fetch(googleApiUrl(url), {
       method: 'POST',
       headers: buildD4Headers({ 'Content-Type': 'application/json' }),
       body: JSON.stringify({ displayName: title })
@@ -474,7 +484,13 @@ function runUploadPdf() {
   }
 
   const uploadBase = trimTrailingSlash($('d4UploadBase').value);
-  const url = `${uploadBase}/${notebookName}/sources:upload?uploadType=media&source.displayName=${encodeURIComponent(file.name)}`;
+  let url;
+  try {
+    url = googleApiUrl(`${uploadBase}/${notebookName}/sources:upload?uploadType=media&source.displayName=${encodeURIComponent(file.name)}`);
+  } catch (err) {
+    logD4(`Hata: ${err.message}`);
+    return;
+  }
   const t0 = performance.now();
 
   const xhr = new XMLHttpRequest();
@@ -558,7 +574,7 @@ async function checkLastSourceState() {
   const url = `${base}/${state.lastSourceName.replace(/^\/+/, '')}`;
   const t0 = performance.now();
   try {
-    const res = await fetch(url, { method: 'GET', headers: buildD4Headers() });
+    const res = await fetch(googleApiUrl(url), { method: 'GET', headers: buildD4Headers() });
     const ms = Math.round(performance.now() - t0);
     const raw = redactSecrets(await res.text());
     logD4(`Kaynak durumu (HTTP ${res.status}, ${ms} ms): ${raw.slice(0, 400)}`, {
@@ -787,7 +803,7 @@ async function listGeminiModels() {
   btn.disabled = true;
   btn.textContent = 'Yükleniyor...';
   try {
-    const res = await fetch(`${base}/models?pageSize=100`, {
+    const res = await fetch(googleApiUrl(`${base}/models?pageSize=100`), {
       method: 'GET',
       headers: { 'x-goog-api-key': apiKey }
     });
@@ -910,7 +926,7 @@ async function transcribeSingleItem(item, { shortTest = false, signal } = {}) {
   const url = `${base}/models/${encodeURIComponent(model)}:generateContent`;
   const t0 = performance.now();
   try {
-    const res = await fetch(url, {
+    const res = await fetch(googleApiUrl(url), {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -925,10 +941,10 @@ async function transcribeSingleItem(item, { shortTest = false, signal } = {}) {
     try { data = JSON.parse(rawText); } catch { /* ham */ }
 
     const usage = data?.usageMetadata ? {
-      promptTokenCount: data.usageMetadata.promptTokenCount ?? 0,
-      candidatesTokenCount: data.usageMetadata.candidatesTokenCount ?? 0,
-      thoughtsTokenCount: data.usageMetadata.thoughtsTokenCount ?? 0,
-      totalTokenCount: data.usageMetadata.totalTokenCount ?? 0
+      promptTokenCount: Number(data.usageMetadata.promptTokenCount) || 0,
+      candidatesTokenCount: Number(data.usageMetadata.candidatesTokenCount) || 0,
+      thoughtsTokenCount: Number(data.usageMetadata.thoughtsTokenCount) || 0,
+      totalTokenCount: Number(data.usageMetadata.totalTokenCount) || 0
     } : null;
 
     if (!res.ok) {
