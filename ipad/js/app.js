@@ -1,13 +1,14 @@
-// TipNot Aşama 0 iPad Deneme Sayfası — Ana uygulama orkestrasyonu (D1 + D2 + D3)
+// TipNot iPad Not Uygulaması — Ana uygulama orkestrasyonu (D1 + D2 + D3)
 
 import { saveStar, deleteStar, getAllStars, countAllStrokes } from './db.js';
 import { initAudioStore } from './audio-store.js';
 import { MetricsTracker, checkStoragePersist, estimateRefreshRate } from './metrics.js';
-import { loadPerfectFreehand, isFreehandAvailable } from './ink.js';
+import { loadPerfectFreehand } from './ink.js';
 import { loadPdfJs, DocumentViewer } from './pdf-viewer.js';
 import { AudioRecorderManager } from './recorder.js';
 
 const $ = (id) => document.getElementById(id);
+const TOOL_PREFS_KEY = 'tipnot_tool_prefs_v1';
 
 // --- DOM Referansları ---
 const dom = {
@@ -16,31 +17,54 @@ const dom = {
   redAlertTime: $('redAlertTime'),
   btnDismissRedAlert: $('btnDismissRedAlert'),
 
-  btnInkMode: $('btnInkMode'),
-  btnListenMode: $('btnListenMode'),
-  selPenSize: $('selPenSize'),
-  btnUndo: $('btnUndo'),
-  chkMouseDraw: $('chkMouseDraw'),
-
-  selPdfOpenMode: $('selPdfOpenMode'),
+  docTabTitle: $('docTabTitle'),
   inputPdfFile: $('inputPdfFile'),
   btnBlankPage: $('btnBlankPage'),
   btnPrevPage: $('btnPrevPage'),
   inputJumpPage: $('inputJumpPage'),
   lblTotalPages: $('lblTotalPages'),
-  btnJumpPage: $('btnJumpPage'),
   btnNextPage: $('btnNextPage'),
-  btnZoomOut: $('btnZoomOut'),
-  lblZoom: $('lblZoom'),
-  btnZoomIn: $('btnZoomIn'),
 
   btnRecToggle: $('btnRecToggle'),
+  lblRecAction: $('lblRecAction'),
   btnRecPause: $('btnRecPause'),
   lblRecTimer: $('lblRecTimer'),
   btnStar: $('btnStar'),
+  btnMoreMenu: $('btnMoreMenu'),
+
+  btnToolBallpoint: $('btnToolBallpoint'),
+  btnToolFountain: $('btnToolFountain'),
+  btnToolHighlighter: $('btnToolHighlighter'),
+  btnToolEraser: $('btnToolEraser'),
+  widthGroup: $('widthGroup'),
+  btnWidth0: $('btnWidth0'),
+  btnWidth1: $('btnWidth1'),
+  btnWidth2: $('btnWidth2'),
+  colorGroup: $('colorGroup'),
+  btnColor0: $('btnColor0'),
+  btnColor1: $('btnColor1'),
+  btnColor2: $('btnColor2'),
+  inputColorPicker: $('inputColorPicker'),
+  btnUndo: $('btnUndo'),
+  btnRedo: $('btnRedo'),
+
+  popoverWidth: $('popoverWidth'),
+  lblWidthValue: $('lblWidthValue'),
+  inputWidthSlider: $('inputWidthSlider'),
+  lblWidthMin: $('lblWidthMin'),
+  lblWidthMax: $('lblWidthMax'),
+
+  popoverMoreMenu: $('popoverMoreMenu'),
   btnRecordings: $('btnRecordings'),
   lblSegCount: $('lblSegCount'),
   btnResults: $('btnResults'),
+  btnListenMode: $('btnListenMode'),
+  lblListenState: $('lblListenState'),
+  btnZoomOut: $('btnZoomOut'),
+  lblZoom: $('lblZoom'),
+  btnZoomIn: $('btnZoomIn'),
+  selPdfOpenMode: $('selPdfOpenMode'),
+  chkMouseDraw: $('chkMouseDraw'),
 
   badgePdfLib: $('badgePdfLib'),
   badgeFreehandLib: $('badgeFreehandLib'),
@@ -84,9 +108,101 @@ const dom = {
   resultsBody: $('resultsBody'),
 };
 
+const widthButtons = [dom.btnWidth0, dom.btnWidth1, dom.btnWidth2];
+const colorButtons = [dom.btnColor0, dom.btnColor1, dom.btnColor2];
+const toolButtons = [
+  dom.btnToolBallpoint,
+  dom.btnToolFountain,
+  dom.btnToolHighlighter,
+  dom.btnToolEraser,
+];
+
+// --- Araç Tercihleri (localStorage) ---
+const DEFAULT_TOOL_PREFS = {
+  activeTool: 'ballpoint',
+  ballpoint: {
+    widths: [0.3, 0.5, 0.7],
+    widthIdx: 1,
+    colors: ['#111827', '#1d4ed8', '#dc2626'],
+    colorIdx: 0,
+  },
+  fountain: {
+    widths: [0.3, 0.5, 0.7],
+    widthIdx: 1,
+    colors: ['#111827', '#1d4ed8', '#dc2626'],
+    colorIdx: 0,
+  },
+  highlighter: {
+    widths: [3, 5, 8],
+    widthIdx: 1,
+    colors: ['#fde047', '#86efac', '#f9a8d4'],
+    colorIdx: 0,
+  },
+};
+
+function getToolWidthRange(tool) {
+  if (tool === 'highlighter') {
+    return { min: 1.0, max: 15.0, step: 0.5 };
+  }
+  return { min: 0.1, max: 2.0, step: 0.1 };
+}
+
+function formatMm(val) {
+  const rounded = Math.round(val * 10) / 10;
+  return Number.isInteger(rounded) ? String(rounded) : rounded.toFixed(1);
+}
+
+function loadToolPrefs() {
+  const base = JSON.parse(JSON.stringify(DEFAULT_TOOL_PREFS));
+  try {
+    const raw = localStorage.getItem(TOOL_PREFS_KEY);
+    if (!raw) return base;
+    const parsed = JSON.parse(raw);
+    if (
+      parsed &&
+      ['ballpoint', 'fountain', 'highlighter', 'eraser'].includes(parsed.activeTool)
+    ) {
+      base.activeTool = parsed.activeTool;
+    }
+    for (const key of ['ballpoint', 'fountain', 'highlighter']) {
+      const src = parsed && parsed[key];
+      if (!src) continue;
+      const range = getToolWidthRange(key);
+      if (Array.isArray(src.widths) && src.widths.length === 3) {
+        base[key].widths = src.widths.map((v, i) => {
+          const n = Number(v);
+          return Number.isFinite(n)
+            ? Math.min(range.max, Math.max(range.min, Math.round(n * 10) / 10))
+            : base[key].widths[i];
+        });
+      }
+      if (typeof src.widthIdx === 'number' && src.widthIdx >= 0 && src.widthIdx <= 2) {
+        base[key].widthIdx = src.widthIdx;
+      }
+      if (Array.isArray(src.colors) && src.colors.length === 3) {
+        base[key].colors = src.colors.map((c, i) =>
+          typeof c === 'string' && /^#[0-9a-fA-F]{6}$/.test(c) ? c : base[key].colors[i]
+        );
+      }
+      if (typeof src.colorIdx === 'number' && src.colorIdx >= 0 && src.colorIdx <= 2) {
+        base[key].colorIdx = src.colorIdx;
+      }
+    }
+  } catch (_) {}
+  return base;
+}
+
+function saveToolPrefs() {
+  try {
+    localStorage.setItem(TOOL_PREFS_KEY, JSON.stringify(toolPrefs));
+  } catch (_) {}
+}
+
+let toolPrefs = loadToolPrefs();
+
 // --- Yardımcılar ---
 let toastTimer = null;
-function showToast(msg, durationMs = 2800) {
+function showToast(msg, durationMs = 2600) {
   dom.toast.textContent = msg;
   dom.toast.classList.remove('hidden');
   if (toastTimer) clearTimeout(toastTimer);
@@ -145,6 +261,7 @@ function showRedAlert(reason) {
 }
 
 function openModal(el) {
+  closeAllPopovers();
   el.classList.remove('hidden');
   el.setAttribute('aria-hidden', 'false');
 }
@@ -152,6 +269,12 @@ function openModal(el) {
 function closeModal(el) {
   el.classList.add('hidden');
   el.setAttribute('aria-hidden', 'true');
+}
+
+function closeAllPopovers() {
+  dom.popoverWidth.classList.add('hidden');
+  dom.popoverMoreMenu.classList.add('hidden');
+  dom.btnMoreMenu.setAttribute('aria-expanded', 'false');
 }
 
 // --- Uygulama Durumu ---
@@ -175,10 +298,10 @@ function updateD1Badges() {
   }
   const s = metrics.getD1Summary();
   if (s.sampleCount > 0) {
-    const framesText = s.p95Frames != null ? ` (~${s.p95Frames} kare)` : '';
-    setPill(dom.badgeLatency, `Gecikme p50/p95: ${s.p50Ms}/${s.p95Ms} ms${framesText}`);
+    const framesText = s.p95Frames != null ? ` (~${s.p95Frames}k)` : '';
+    setPill(dom.badgeLatency, `Gecikme: ${s.p50Ms}/${s.p95Ms} ms${framesText}`);
   } else {
-    setPill(dom.badgeLatency, 'Gecikme p50/p95: —');
+    setPill(dom.badgeLatency, 'Gecikme: —');
   }
   const brokenKind = s.moveWithoutDown > 0 || s.pointerCancelCount > 0 ? 'pill-warn' : '';
   setPill(dom.badgeBroken, `Kopan: ${s.moveWithoutDown}/${s.pointerCancelCount}`, brokenKind);
@@ -190,28 +313,38 @@ const recorder = new AudioRecorderManager({
   audioEl: dom.audioPlayer,
   onStateChange(state) {
     dom.btnRecToggle.classList.remove('recording', 'paused');
+    dom.lblRecTimer.classList.remove('active');
     if (state === 'starting') {
       dom.btnRecToggle.disabled = true;
-      dom.btnRecToggle.textContent = 'Başlatılıyor...';
+      dom.lblRecAction.textContent = 'Başlıyor...';
       dom.btnRecPause.disabled = true;
-      dom.btnRecPause.textContent = 'Duraklat';
+      dom.btnRecPause.classList.add('hidden');
     } else if (state === 'recording') {
       dom.btnRecToggle.disabled = false;
-      dom.btnRecToggle.textContent = '■ Durdur';
+      dom.lblRecAction.textContent = 'Durdur';
       dom.btnRecToggle.classList.add('recording');
+      dom.lblRecTimer.classList.add('active');
       dom.btnRecPause.disabled = false;
-      dom.btnRecPause.textContent = 'Duraklat';
+      dom.btnRecPause.classList.remove('hidden');
+      dom.btnRecPause.title = 'Kaydı duraklat';
+      dom.btnRecPause.setAttribute('aria-label', 'Duraklat');
+      dom.btnRecPause.innerHTML =
+        '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><rect x="6" y="5" width="4" height="14" rx="1" fill="currentColor"/><rect x="14" y="5" width="4" height="14" rx="1" fill="currentColor"/></svg>';
     } else if (state === 'paused') {
       dom.btnRecToggle.disabled = false;
-      dom.btnRecToggle.textContent = '■ Durdur';
+      dom.lblRecAction.textContent = 'Durdur';
       dom.btnRecToggle.classList.add('paused');
       dom.btnRecPause.disabled = false;
-      dom.btnRecPause.textContent = 'Devam';
+      dom.btnRecPause.classList.remove('hidden');
+      dom.btnRecPause.title = 'Kayda devam et';
+      dom.btnRecPause.setAttribute('aria-label', 'Devam et');
+      dom.btnRecPause.innerHTML =
+        '<svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M8 5v14l11-7z" fill="currentColor"/></svg>';
     } else {
       dom.btnRecToggle.disabled = false;
-      dom.btnRecToggle.textContent = '● Kayıt';
+      dom.lblRecAction.textContent = 'Kayıt';
       dom.btnRecPause.disabled = true;
-      dom.btnRecPause.textContent = 'Duraklat';
+      dom.btnRecPause.classList.add('hidden');
     }
   },
   onTimerTick(elapsedMs) {
@@ -253,6 +386,10 @@ const viewer = new DocumentViewer({
     const kind = isErr ? 'pill-err' : text.includes('Kaydediliyor') ? 'pill-warn' : 'pill-ok';
     setPill(dom.badgeSaveState, text, kind);
   },
+  onDocChange(title) {
+    dom.docTabTitle.textContent = title || 'Boş Not';
+    dom.docTabTitle.parentElement.title = title || 'Boş Not';
+  },
   onPageChange(cur, total) {
     dom.inputJumpPage.value = String(cur);
     dom.inputJumpPage.max = String(total);
@@ -260,6 +397,10 @@ const viewer = new DocumentViewer({
   },
   onZoomChange(zoom) {
     dom.lblZoom.textContent = `${Math.round(zoom * 100)}%`;
+  },
+  onHistoryChange({ canUndo, canRedo }) {
+    dom.btnUndo.disabled = !canUndo;
+    dom.btnRedo.disabled = !canRedo;
   },
   onLatencyUpdate() {
     updateD1Badges();
@@ -279,6 +420,91 @@ const viewer = new DocumentViewer({
     showToast(msg);
   },
 });
+
+// --- Araç Çubuğu Senkronizasyonu ---
+function applyToolPrefsToUIAndViewer() {
+  const activeTool = toolPrefs.activeTool;
+  viewer.tool = activeTool;
+
+  for (const btn of toolButtons) {
+    const isAct = btn.dataset.tool === activeTool;
+    btn.classList.toggle('active', isAct);
+    btn.setAttribute('aria-pressed', isAct ? 'true' : 'false');
+  }
+
+  const isEraser = activeTool === 'eraser';
+  dom.widthGroup.classList.toggle('disabled-group', isEraser);
+  dom.colorGroup.classList.toggle('disabled-group', isEraser);
+
+  if (isEraser) {
+    dom.popoverWidth.classList.add('hidden');
+    return;
+  }
+
+  const cfg = toolPrefs[activeTool] || toolPrefs.ballpoint;
+  const range = getToolWidthRange(activeTool);
+
+  const activeColor = cfg.colors[cfg.colorIdx] || '#111827';
+
+  // Kalınlık düğmeleri: nokta boyutu log ölçekli (0.3/0.5/0.7 gözle ayırt edilsin), rengi aktif renk
+  widthButtons.forEach((btn, idx) => {
+    const val = cfg.widths[idx];
+    const isAct = idx === cfg.widthIdx;
+    btn.classList.toggle('active', isAct);
+    btn.setAttribute('aria-label', `Kalınlık ${formatMm(val)} mm`);
+    const label = btn.querySelector('.width-label');
+    const dot = btn.querySelector('.width-dot');
+    if (label) label.textContent = formatMm(val);
+    if (dot) {
+      const ratio = Math.log(val / range.min) / Math.log(range.max / range.min);
+      const px = Math.round(4 + Math.min(1, Math.max(0, ratio)) * 14);
+      dot.style.width = `${px}px`;
+      dot.style.height = `${px}px`;
+      dot.style.background = activeColor;
+    }
+  });
+
+  // Renk düğmeleri
+  colorButtons.forEach((btn, idx) => {
+    const col = cfg.colors[idx];
+    const isAct = idx === cfg.colorIdx;
+    btn.classList.toggle('active', isAct);
+    const swatch = btn.querySelector('.color-swatch');
+    if (swatch) swatch.style.background = col;
+  });
+
+  const activeWidth = cfg.widths[cfg.widthIdx] || 0.5;
+  dom.inputColorPicker.value = activeColor;
+
+  viewer.penColor = activeColor;
+  viewer.penWidthMm = activeWidth;
+}
+
+function openWidthPopover(anchorBtn) {
+  const activeTool = toolPrefs.activeTool;
+  if (activeTool === 'eraser') return;
+  const cfg = toolPrefs[activeTool];
+  const range = getToolWidthRange(activeTool);
+  const val = cfg.widths[cfg.widthIdx];
+
+  dom.inputWidthSlider.min = String(range.min);
+  dom.inputWidthSlider.max = String(range.max);
+  dom.inputWidthSlider.step = String(range.step);
+  dom.inputWidthSlider.value = String(val);
+  dom.lblWidthValue.textContent = `${formatMm(val)} mm`;
+  dom.lblWidthMin.textContent = `${formatMm(range.min)} mm`;
+  dom.lblWidthMax.textContent = `${formatMm(range.max)} mm`;
+
+  dom.popoverMoreMenu.classList.add('hidden');
+  dom.btnMoreMenu.setAttribute('aria-expanded', 'false');
+  dom.popoverWidth.classList.remove('hidden');
+
+  const rect = anchorBtn.getBoundingClientRect();
+  const popW = 230;
+  const left = Math.max(10, Math.min(window.innerWidth - popW - 10, rect.left + rect.width / 2 - popW / 2));
+  dom.popoverWidth.style.left = `${Math.round(left)}px`;
+  dom.popoverWidth.style.top = `${Math.round(rect.bottom + 8)}px`;
+}
 
 // --- ⭐ ve Parça Listelerini Çizme ---
 function renderStarsList() {
@@ -499,52 +725,121 @@ function bindUIEvents() {
     dom.redAlertBanner.classList.add('hidden');
   });
 
-  // Kalem modu (Ham / perfect-freehand)
-  dom.btnInkMode.addEventListener('click', () => {
-    if (viewer.inkMode === 'raw') {
-      if (!isFreehandAvailable()) {
-        showToast('perfect-freehand yok — ham modda devam ediliyor');
-        return;
+  // Araç seçimi (tükenmez, dolma, fosforlu, silgi)
+  for (const btn of toolButtons) {
+    btn.addEventListener('click', () => {
+      const nextTool = btn.dataset.tool;
+      if (!nextTool) return;
+      toolPrefs.activeTool = nextTool;
+      saveToolPrefs();
+      closeAllPopovers();
+      applyToolPrefsToUIAndViewer();
+    });
+  }
+
+  // Kalınlık seçimi (seçili olana tekrar dokununca kaydırıcı açılır)
+  widthButtons.forEach((btn, idx) => {
+    btn.addEventListener('click', (ev) => {
+      ev.stopPropagation();
+      const activeTool = toolPrefs.activeTool;
+      if (activeTool === 'eraser') return;
+      const cfg = toolPrefs[activeTool];
+      if (cfg.widthIdx === idx) {
+        if (!dom.popoverWidth.classList.contains('hidden')) {
+          dom.popoverWidth.classList.add('hidden');
+        } else {
+          openWidthPopover(btn);
+        }
+      } else {
+        cfg.widthIdx = idx;
+        saveToolPrefs();
+        dom.popoverWidth.classList.add('hidden');
+        applyToolPrefsToUIAndViewer();
       }
-      viewer.inkMode = 'perfect-freehand';
-      dom.btnInkMode.textContent = 'Kalem: Freehand';
-      dom.btnInkMode.classList.add('btn-active');
-    } else {
-      viewer.inkMode = 'raw';
-      dom.btnInkMode.textContent = 'Kalem: Ham';
-      dom.btnInkMode.classList.remove('btn-active');
+    });
+  });
+
+  // Kalınlık kaydırıcısı
+  dom.inputWidthSlider.addEventListener('input', () => {
+    const activeTool = toolPrefs.activeTool;
+    if (activeTool === 'eraser') return;
+    const cfg = toolPrefs[activeTool];
+    const val = Math.round(Number(dom.inputWidthSlider.value) * 10) / 10;
+    if (!Number.isFinite(val)) return;
+    cfg.widths[cfg.widthIdx] = val;
+    dom.lblWidthValue.textContent = `${formatMm(val)} mm`;
+    saveToolPrefs();
+    applyToolPrefsToUIAndViewer();
+  });
+
+  // Renk seçimi
+  colorButtons.forEach((btn, idx) => {
+    btn.addEventListener('click', () => {
+      const activeTool = toolPrefs.activeTool;
+      if (activeTool === 'eraser') return;
+      toolPrefs[activeTool].colorIdx = idx;
+      saveToolPrefs();
+      dom.popoverWidth.classList.add('hidden');
+      applyToolPrefsToUIAndViewer();
+    });
+  });
+
+  // Özel renk seçici (seçili renk slotunu günceller)
+  dom.inputColorPicker.addEventListener('input', () => {
+    const activeTool = toolPrefs.activeTool;
+    if (activeTool === 'eraser') return;
+    const cfg = toolPrefs[activeTool];
+    cfg.colors[cfg.colorIdx] = dom.inputColorPicker.value;
+    saveToolPrefs();
+    applyToolPrefsToUIAndViewer();
+  });
+
+  // Geri Al / İleri Al
+  dom.btnUndo.addEventListener('click', () => viewer.undo());
+  dom.btnRedo.addEventListener('click', () => viewer.redo());
+
+  // "..." Menüsü aç/kapa
+  dom.btnMoreMenu.addEventListener('click', (ev) => {
+    ev.stopPropagation();
+    const isHidden = dom.popoverMoreMenu.classList.contains('hidden');
+    closeAllPopovers();
+    if (isHidden) {
+      dom.popoverMoreMenu.classList.remove('hidden');
+      dom.btnMoreMenu.setAttribute('aria-expanded', 'true');
+    }
+  });
+
+  // Popover dışına tıklayınca kapat
+  document.addEventListener('pointerdown', (ev) => {
+    const target = ev.target;
+    if (
+      !dom.popoverWidth.classList.contains('hidden') &&
+      !dom.popoverWidth.contains(target) &&
+      !dom.widthGroup.contains(target)
+    ) {
+      dom.popoverWidth.classList.add('hidden');
+    }
+    if (
+      !dom.popoverMoreMenu.classList.contains('hidden') &&
+      !dom.popoverMoreMenu.contains(target) &&
+      !dom.btnMoreMenu.contains(target)
+    ) {
+      dom.popoverMoreMenu.classList.add('hidden');
+      dom.btnMoreMenu.setAttribute('aria-expanded', 'false');
     }
   });
 
   // Dinle modu
   dom.btnListenMode.addEventListener('click', () => {
     viewer.listenMode = !viewer.listenMode;
-    dom.btnListenMode.textContent = viewer.listenMode ? 'Dinle: Açık' : 'Dinle: Kapalı';
-    dom.btnListenMode.classList.toggle('btn-active', viewer.listenMode);
+    dom.lblListenState.textContent = viewer.listenMode ? 'Açık' : 'Kapalı';
+    dom.lblListenState.classList.toggle('active', viewer.listenMode);
+    closeAllPopovers();
     showToast(
       viewer.listenMode
         ? 'Dinle modu açık: çizgiye dokunarak sese gidin'
         : 'Dinle modu kapalı (parmakla uzun basma hâlâ çalışır)'
     );
-  });
-
-  // Kalem renkleri
-  document.querySelectorAll('.swatch[data-color]').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      document.querySelectorAll('.swatch[data-color]').forEach((b) => b.classList.remove('active'));
-      btn.classList.add('active');
-      viewer.penColor = btn.dataset.color || '#111827';
-    });
-  });
-
-  // Kalem kalınlığı
-  dom.selPenSize.addEventListener('change', () => {
-    viewer.penSize = Number(dom.selPenSize.value) || 3.5;
-  });
-
-  // Geri al
-  dom.btnUndo.addEventListener('click', () => {
-    viewer.undoLastStrokeOnCurrentPage();
   });
 
   // Masaüstü fare çizimi
@@ -571,7 +866,9 @@ function bindUIEvents() {
   // Sayfa gezintisi
   dom.btnPrevPage.addEventListener('click', () => viewer.jumpToPage(viewer.currentPage - 1));
   dom.btnNextPage.addEventListener('click', () => viewer.jumpToPage(viewer.currentPage + 1));
-  dom.btnJumpPage.addEventListener('click', () => viewer.jumpToPage(dom.inputJumpPage.value));
+  dom.inputJumpPage.addEventListener('change', () => {
+    viewer.jumpToPage(dom.inputJumpPage.value);
+  });
   dom.inputJumpPage.addEventListener('keydown', (ev) => {
     if (ev.key === 'Enter') {
       ev.preventDefault();
@@ -757,6 +1054,7 @@ function bindUIEvents() {
 
   document.addEventListener('keydown', (ev) => {
     if (ev.key === 'Escape') {
+      closeAllPopovers();
       closeModal(dom.drawerRecordings);
       closeModal(dom.modalResults);
     }
@@ -778,6 +1076,7 @@ async function registerServiceWorker() {
 }
 
 async function boot() {
+  applyToolPrefsToUIAndViewer();
   bindUIEvents();
 
   // Paralel başlatma: depo, persist, kütüphaneler, SW, Hz tahmini

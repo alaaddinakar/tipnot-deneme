@@ -1,4 +1,4 @@
-// PDF (D2) + Boş Sayfa + Kalem Tuvali (D1) + Sanallaştırma (görünen ±1)
+// PDF (D2) + Boş Sayfa + Kalem Tuvali (D1) + Fosforlu Katmanı + Silgi + Geri/İleri Al + Sanallaştırma (görünen ±1)
 
 import {
   saveStroke,
@@ -10,9 +10,9 @@ import {
 } from './db.js';
 import {
   drawStroke,
-  drawRawSegment,
-  redrawAllStrokes,
+  redrawPageStrokes,
   findClosestStroke,
+  findStrokesHitByEraser,
   isFreehandAvailable,
 } from './ink.js';
 import { normalizeEventTimeStamp } from './metrics.js';
@@ -20,6 +20,7 @@ import { normalizeEventTimeStamp } from './metrics.js';
 const MAX_DPR = 2;
 const MAX_CANVAS_PIXELS = 4_000_000; // Tuval başına 4 MP üst sınır (iPad Safari bellek koruması)
 const DEFAULT_ASPECT = 1123 / 794; // A4 oranı
+const LATENCY_UI_THROTTLE_MS = 400;
 
 let pdfjsLib = null;
 
@@ -69,8 +70,11 @@ export class DocumentViewer {
     this.onStrokeAudioSeek = options.onStrokeAudioSeek || (() => {});
     this.onStarClick = options.onStarClick || (() => {});
     this.onToast = options.onToast || (() => {});
+    this.onHistoryChange = options.onHistoryChange || (() => {});
+    this.onDocChange = options.onDocChange || (() => {});
 
     this.docId = 'blank';
+    this.docTitle = 'Boş Not';
     this.pdfDoc = null;
     this.activeBlobUrl = null;
     this.numPages = 1;
@@ -79,10 +83,10 @@ export class DocumentViewer {
     this.basePageWidth = this._computeBaseWidth();
     this.defaultAspect = DEFAULT_ASPECT;
 
-    // Kalem ayarları
-    this.inkMode = 'raw'; // 'raw' | 'perfect-freehand'
+    // Kalem / araç ayarları (varsayılan ve tek çizim motoru: perfect-freehand)
+    this.tool = 'ballpoint'; // 'ballpoint' | 'fountain' | 'highlighter' | 'eraser'
     this.penColor = '#111827';
-    this.penSize = 3.5;
+    this.penWidthMm = 0.5;
     this.listenMode = false;
     this.allowMouseDraw = false;
 
@@ -91,19 +95,29 @@ export class DocumentViewer {
     this.renderedPages = new Set();
     this.allocatedPages = new Set();
     this.starsByPage = new Map(); // pageNum -> [star]
+    this.historyByPage = new Map(); // pageNum -> { undo: [], redo: [] }
     this._visibleUpdateSeq = 0;
     this._strokeIoChain = Promise.resolve();
 
-    // Tek ortak canlı çizim tuvali (sadece perfect-freehand aktif çizim sırasında)
+    // Tek ortak canlı çizim tuvali (desynchronized context ile düşük gecikme)
     this.liveCanvas = document.createElement('canvas');
-    this.liveCanvas.className = 'live-canvas';
+    this.liveCanvas.className = 'live-canvas hidden';
+    this.liveCtx =
+      this.liveCanvas.getContext('2d', { desynchronized: true }) ||
+      this.liveCanvas.getContext('2d');
 
-    // Aktif kalem çizimi durumu
+    // Fosforlu canlı çizim anlık görüntüsü (üst üste binince koyulaşmayı önler)
+    this.hlSnapshotCanvas = document.createElement('canvas');
+    this.hlSnapshotCtx = this.hlSnapshotCanvas.getContext('2d');
+
+    // Aktif kalem / silgi durumu
     this.activeStroke = null;
-    this.pendingMovePts = [];
+    this.activeEraser = null;
+    this.predictedPoints = null;
     this.pendingLatencyTs = null;
     this.drawRafId = null;
     this.lastActiveDrawRafTs = null;
+    this.lastLatencyUiTs = 0;
     this.brokenMoveFlag = false;
 
     // Parmak kaydırma / yakınlaştırma / uzun basma durumu
@@ -135,9 +149,32 @@ export class DocumentViewer {
     };
   }
 
+  _getPageHistory(pageNum) {
+    let h = this.historyByPage.get(pageNum);
+    if (!h) {
+      h = { undo: [], redo: [] };
+      this.historyByPage.set(pageNum, h);
+    }
+    return h;
+  }
+
+  getHistoryState() {
+    const h = this.historyByPage.get(this.currentPage);
+    const slot = this.slots[this.currentPage];
+    const hasUndo = Boolean((h && h.undo.length > 0) || (slot && slot.strokes && slot.strokes.length > 0));
+    const hasRedo = Boolean(h && h.redo.length > 0);
+    return { canUndo: hasUndo, canRedo: hasRedo };
+  }
+
+  _emitHistoryChange() {
+    this.onHistoryChange(this.getHistoryState());
+  }
+
   async initBlankMode() {
     this._destroyPdfDoc();
     this.docId = 'blank';
+    this.docTitle = 'Boş Not';
+    this.historyByPage.clear();
     let savedCount = 1;
     try {
       const v = await getMeta('blankPageCount');
@@ -148,14 +185,15 @@ export class DocumentViewer {
     this.defaultAspect = DEFAULT_ASPECT;
     this.currentPage = 1;
     this._rebuildSlots();
+    this.onDocChange(this.docTitle, false);
     this.onPageChange(1, this.numPages);
     this.onPdfTiming('Boş sayfa modu');
     await this.updateVisiblePages();
+    this._emitHistoryChange();
   }
 
   async addBlankPage() {
     if (this.pdfDoc) {
-      // PDF açıkken boş sayfa moduna dön
       await this.initBlankMode();
       this.onToast('Boş sayfa moduna geçildi');
       return;
@@ -175,10 +213,30 @@ export class DocumentViewer {
     return next;
   }
 
+  _hideLiveCanvas(releaseMemory = false) {
+    this.liveCanvas.classList.add('hidden');
+    if (this.liveCtx && this.liveCanvas.width > 0 && this.liveCanvas.height > 0) {
+      this.liveCtx.clearRect(0, 0, this.liveCanvas.width, this.liveCanvas.height);
+    }
+    if (releaseMemory) {
+      this.liveCanvas.width = 0;
+      this.liveCanvas.height = 0;
+      if (this.liveCanvas.parentElement) {
+        this.liveCanvas.parentElement.removeChild(this.liveCanvas);
+      }
+      this.hlSnapshotCanvas.width = 0;
+      this.hlSnapshotCanvas.height = 0;
+    }
+  }
+
   _destroyPdfDoc() {
     if (this.activeStroke) {
       this._finishActiveStroke(false);
     }
+    if (this.activeEraser) {
+      this._finishActiveEraser();
+    }
+    this._hideLiveCanvas(true);
     for (const pageNum of Array.from(new Set([...this.renderedPages, ...this.allocatedPages]))) {
       this._releaseSlot(pageNum);
     }
@@ -198,7 +256,7 @@ export class DocumentViewer {
 
   async openPdfFile(file, openMode = 'objecturl-range') {
     if (!pdfjsLib) {
-      const msg = 'pdf.js yok (deneme/ipad/vendor/pdfjs/pdf.mjs bulunamadı)';
+      const msg = 'pdf.js yok (ipad/vendor/pdfjs/pdf.mjs bulunamadı)';
       this.metrics.recordPdfOpen({
         mode: openMode,
         filename: file.name,
@@ -215,6 +273,7 @@ export class DocumentViewer {
     }
 
     this._destroyPdfDoc();
+    this.historyByPage.clear();
     const sizeMB = Math.round((file.size / (1024 * 1024)) * 100) / 100;
     const tStart = performance.now();
     this.onPdfTiming(`Açılıyor (${openMode})...`);
@@ -250,26 +309,26 @@ export class DocumentViewer {
       const pdfDoc = await loadingTask.promise;
       const openMs = Math.round((performance.now() - tStart) * 10) / 10;
 
-      // İlk sayfanın oranını al
       const firstPage = await pdfDoc.getPage(1);
       const vp1 = firstPage.getViewport({ scale: 1 });
       this.defaultAspect = vp1.height / vp1.width;
 
       this.pdfDoc = pdfDoc;
       this.docId = `pdf:${file.name}:${file.size}`;
+      this.docTitle = file.name.replace(/\.pdf$/i, '') || file.name;
       this.numPages = pdfDoc.numPages;
       this.currentPage = 1;
 
       this._rebuildSlots();
       this.viewportEl.scrollTop = 0;
+      this.onDocChange(this.docTitle, true);
       this.onPageChange(1, this.numPages);
 
-      // İlk sayfayı hemen çiz ve toplam ilk-sayfa süresini ölç
       await this._renderSlot(1);
       const firstPageMs = Math.round((performance.now() - tStart) * 10) / 10;
 
-      // Komşu sayfa (+1) da hazırlansın
       this.updateVisiblePages();
+      this._emitHistoryChange();
 
       this.metrics.recordPdfOpen({
         mode: openMode,
@@ -283,7 +342,7 @@ export class DocumentViewer {
       });
 
       this.onPdfTiming(`${file.name} (${pdfDoc.numPages}s, ${sizeMB}MB) | ilk: ${firstPageMs} ms`);
-      this.onToast(`PDF açıldı (${openMode}): ilk sayfa ${firstPageMs} ms`);
+      this.onToast(`PDF açıldı: ilk sayfa ${firstPageMs} ms`);
       return true;
     } catch (err) {
       const failMs = Math.round((performance.now() - tStart) * 10) / 10;
@@ -303,7 +362,7 @@ export class DocumentViewer {
         firstPageMs: null,
       });
       this.onPdfTiming(`PDF hata (${openMode}): ${errMsg}`);
-      this.onToast(`PDF açılamadı (${openMode}): ${errMsg}`);
+      this.onToast(`PDF açılamadı: ${errMsg}`);
       await this.initBlankMode();
       return false;
     }
@@ -339,6 +398,12 @@ export class DocumentViewer {
     pdfCanvas.width = 0;
     pdfCanvas.height = 0;
 
+    // Fosforlu katmanı (mix-blend-mode: multiply, opacity ile yazıyı kapatmaz ve üst üste koyulaşmaz)
+    const hlCanvas = document.createElement('canvas');
+    hlCanvas.className = 'hl-canvas';
+    hlCanvas.width = 0;
+    hlCanvas.height = 0;
+
     const inkCanvas = document.createElement('canvas');
     inkCanvas.className = 'ink-canvas';
     inkCanvas.width = 0;
@@ -353,6 +418,7 @@ export class DocumentViewer {
     starRail.className = 'star-rail';
 
     el.appendChild(pdfCanvas);
+    el.appendChild(hlCanvas);
     el.appendChild(inkCanvas);
     el.appendChild(badge);
     el.appendChild(starRail);
@@ -361,7 +427,10 @@ export class DocumentViewer {
       pageNum,
       el,
       pdfCanvas,
+      hlCanvas,
       inkCanvas,
+      hlCtx: null,
+      inkCtx: null,
       badge,
       starRail,
       aspect: this.defaultAspect,
@@ -385,6 +454,32 @@ export class DocumentViewer {
     return slot;
   }
 
+  _ensureHlCanvas(slot) {
+    if (!slot || slot.pxW <= 0 || slot.pxH <= 0) return null;
+    if (slot.hlCanvas.width !== slot.pxW || slot.hlCanvas.height !== slot.pxH) {
+      slot.hlCanvas.width = slot.pxW;
+      slot.hlCanvas.height = slot.pxH;
+      slot.hlCtx = slot.hlCanvas.getContext('2d');
+    } else if (!slot.hlCtx) {
+      slot.hlCtx = slot.hlCanvas.getContext('2d');
+    }
+    return slot.hlCtx;
+  }
+
+  _redrawSlotStrokes(slot) {
+    if (!slot || slot.pxW <= 0 || slot.pxH <= 0) return;
+    if (!slot.inkCtx) slot.inkCtx = slot.inkCanvas.getContext('2d');
+    const hasHl = slot.strokes.some((s) => s.tool === 'highlighter');
+    let hlCtx = null;
+    if (hasHl) {
+      hlCtx = this._ensureHlCanvas(slot);
+    } else if (slot.hlCanvas.width > 0) {
+      if (!slot.hlCtx) slot.hlCtx = slot.hlCanvas.getContext('2d');
+      slot.hlCtx.clearRect(0, 0, slot.hlCanvas.width, slot.hlCanvas.height);
+    }
+    redrawPageStrokes(slot.inkCtx, hlCtx, slot.strokes, slot.pxW, slot.pxH);
+  }
+
   setStarsList(stars) {
     this.starsByPage.clear();
     for (const s of stars || []) {
@@ -392,7 +487,6 @@ export class DocumentViewer {
       if (!this.starsByPage.has(s.page)) this.starsByPage.set(s.page, []);
       this.starsByPage.get(s.page).push(s);
     }
-    // Görünür slotların yıldızlarını yenile
     for (const pageNum of this.renderedPages) {
       this._renderStarsForSlot(this.slots[pageNum]);
     }
@@ -421,7 +515,6 @@ export class DocumentViewer {
     if (this.numPages <= 1) return 1;
     const midY = this.viewportEl.scrollTop + this.viewportEl.clientHeight * 0.45;
 
-    // İkili arama (500+ sayfada hızlı)
     let lo = 1;
     let hi = this.numPages;
     while (lo < hi) {
@@ -441,6 +534,7 @@ export class DocumentViewer {
     if (cur !== this.currentPage) {
       this.currentPage = cur;
       this.onPageChange(this.currentPage, this.numPages);
+      this._emitHistoryChange();
     }
 
     const wanted = new Set();
@@ -448,18 +542,19 @@ export class DocumentViewer {
       if (p >= 1 && p <= this.numPages) wanted.add(p);
     }
 
-    // Görünümden çıkan sayfaların tuvallerini sıfırla (çizimi bitmemiş olanlar dahil)
     for (const p of Array.from(new Set([...this.renderedPages, ...this.allocatedPages]))) {
       if (!wanted.has(p)) {
         this._releaseSlot(p);
       }
     }
 
-    // Önce aktif sayfa, sonra komşuları (±1) çiz
     const order = [cur, cur + 1, cur - 1].filter((p) => wanted.has(p));
     for (const p of order) {
       if (seq !== this._visibleUpdateSeq) return;
       await this._renderSlot(p);
+    }
+    if (seq === this._visibleUpdateSeq) {
+      this._emitHistoryChange();
     }
   }
 
@@ -468,6 +563,12 @@ export class DocumentViewer {
     if (!slot) return;
     if (this.activeStroke && this.activeStroke.page === pageNum) {
       this._finishActiveStroke(false);
+    }
+    if (this.activeEraser && this.activeEraser.page === pageNum) {
+      this._finishActiveEraser();
+    }
+    if (this.liveCanvas.parentElement === slot.el) {
+      this._hideLiveCanvas(true);
     }
     slot.renderToken += 1;
     slot.renderingZoom = 0;
@@ -486,8 +587,12 @@ export class DocumentViewer {
     }
     slot.pdfCanvas.width = 0;
     slot.pdfCanvas.height = 0;
+    slot.hlCanvas.width = 0;
+    slot.hlCanvas.height = 0;
     slot.inkCanvas.width = 0;
     slot.inkCanvas.height = 0;
+    slot.hlCtx = null;
+    slot.inkCtx = null;
     slot.pxW = 0;
     slot.pxH = 0;
     slot.rendered = false;
@@ -501,7 +606,6 @@ export class DocumentViewer {
     const slot = this.slots[pageNum];
     if (!slot) return false;
 
-    // Aynı zoomda zaten çiziliyse geç
     if (
       slot.rendered &&
       slot.renderedZoom === this.zoom &&
@@ -512,7 +616,6 @@ export class DocumentViewer {
       return true;
     }
 
-    // Aynı zoom için aktif çizim zaten sürüyorsa iptal etmek yerine onu bekle
     if (slot.activeRenderPromise && slot.renderingZoom === this.zoom) {
       return slot.activeRenderPromise;
     }
@@ -565,7 +668,6 @@ export class DocumentViewer {
       slot.pxW = pxW;
       slot.pxH = pxH;
 
-      // PDF / Boş sayfa tuvalini hazırla
       this.allocatedPages.add(pageNum);
       slot.pdfCanvas.width = pxW;
       slot.pdfCanvas.height = pxH;
@@ -609,19 +711,23 @@ export class DocumentViewer {
       // Kalem tuvali ve kayıtlı çizgiler
       slot.inkCanvas.width = pxW;
       slot.inkCanvas.height = pxH;
+      slot.inkCtx = slot.inkCanvas.getContext('2d');
+      slot.hlCanvas.width = 0;
+      slot.hlCanvas.height = 0;
+      slot.hlCtx = null;
+
       try {
         await this._strokeIoChain.catch(() => {});
         if (slot.renderToken !== myToken) return false;
         const strokes = await getStrokesByPage(this.docId, pageNum);
         if (slot.renderToken !== myToken) return false;
-        slot.strokes = strokes || [];
+        slot.strokes = (strokes || []).sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
       } catch (_) {
         if (slot.renderToken !== myToken) return false;
         slot.strokes = [];
       }
-      const inkCtx = slot.inkCanvas.getContext('2d');
-      redrawAllStrokes(inkCtx, slot.strokes, pxW, pxH);
 
+      this._redrawSlotStrokes(slot);
       this._renderStarsForSlot(slot);
       slot.rendered = true;
       slot.renderedZoom = targetZoom;
@@ -636,6 +742,8 @@ export class DocumentViewer {
       } else if (!this.allocatedPages.has(pageNum)) {
         slot.pdfCanvas.width = 0;
         slot.pdfCanvas.height = 0;
+        slot.hlCanvas.width = 0;
+        slot.hlCanvas.height = 0;
         slot.inkCanvas.width = 0;
         slot.inkCanvas.height = 0;
       }
@@ -658,7 +766,6 @@ export class DocumentViewer {
     this.currentPage = p;
     this.onPageChange(p, this.numPages);
 
-    // Görünümden çıkanları boşalt, hedef sayfayı hemen çiz
     const wanted = new Set([p - 1, p, p + 1].filter((n) => n >= 1 && n <= this.numPages));
     for (const oldP of Array.from(new Set([...this.renderedPages, ...this.allocatedPages]))) {
       if (!wanted.has(oldP)) this._releaseSlot(oldP);
@@ -672,7 +779,8 @@ export class DocumentViewer {
       this.onPdfTiming(`Sayfa ${fromPage}→${p}: ${jumpMs} ms`);
     }
 
-    // Komşuları arka planda çiz
+    this._emitHistoryChange();
+
     for (const n of [p + 1, p - 1]) {
       if (wanted.has(n)) this._renderSlot(n).catch(() => {});
     }
@@ -683,6 +791,9 @@ export class DocumentViewer {
     if (clamped === this.zoom) return;
     if (this.activeStroke) {
       this._finishActiveStroke(false);
+    }
+    if (this.activeEraser) {
+      this._finishActiveEraser();
     }
 
     const oldZoom = this.zoom;
@@ -713,22 +824,100 @@ export class DocumentViewer {
     await this.updateVisiblePages();
   }
 
-  async undoLastStrokeOnCurrentPage() {
+  // --- Geri Al / İleri Al ---
+  async undo() {
     const slot = this.slots[this.currentPage];
-    if (!slot || !slot.strokes || slot.strokes.length === 0) {
-      this.onToast('Bu sayfada geri alınacak çizgi yok');
+    if (!slot) return;
+    const hist = this._getPageHistory(this.currentPage);
+
+    let action = hist.undo.pop();
+    if (!action) {
+      // Önceki oturumdan kalan çizgiler için yedek geri alma
+      if (!slot.strokes || slot.strokes.length === 0) {
+        this.onToast('Bu sayfada geri alınacak işlem yok');
+        this._emitHistoryChange();
+        return;
+      }
+      const last = slot.strokes[slot.strokes.length - 1];
+      action = { type: 'add', stroke: last };
+    }
+
+    if (action.type === 'add') {
+      const idx = slot.strokes.findIndex((s) => s.id === action.stroke.id);
+      if (idx !== -1) slot.strokes.splice(idx, 1);
+      this._redrawSlotStrokes(slot);
+      hist.redo.push(action);
+      this._emitHistoryChange();
+      try {
+        await this._enqueueStrokeIo(() => deleteStroke(action.stroke.id));
+        this.onSaveState('Kaydedildi (geri alındı)');
+      } catch (_) {
+        this.onSaveState('Silme hatası', true);
+      }
+    } else if (action.type === 'erase') {
+      const existingIds = new Set(slot.strokes.map((s) => s.id));
+      for (const st of action.strokes) {
+        if (!existingIds.has(st.id)) {
+          slot.strokes.push(st);
+        }
+      }
+      slot.strokes.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+      this._redrawSlotStrokes(slot);
+      hist.redo.push(action);
+      this._emitHistoryChange();
+      try {
+        await this._enqueueStrokeIo(async () => {
+          for (const st of action.strokes) {
+            await saveStroke(st);
+          }
+        });
+        this.onSaveState('Kaydedildi (silme geri alındı)');
+      } catch (_) {
+        this.onSaveState('Kayıt hatası', true);
+      }
+    }
+  }
+
+  async redo() {
+    const slot = this.slots[this.currentPage];
+    if (!slot) return;
+    const hist = this._getPageHistory(this.currentPage);
+    const action = hist.redo.pop();
+    if (!action) {
+      this._emitHistoryChange();
       return;
     }
-    const removed = slot.strokes.pop();
-    const ctx = slot.inkCanvas.getContext('2d');
-    if (slot.pxW > 0 && slot.pxH > 0) {
-      redrawAllStrokes(ctx, slot.strokes, slot.pxW, slot.pxH);
-    }
-    try {
-      await this._enqueueStrokeIo(() => deleteStroke(removed.id));
-      this.onSaveState('Kaydedildi (geri alındı)');
-    } catch (err) {
-      this.onSaveState('Silme hatası', true);
+
+    if (action.type === 'add') {
+      if (!slot.strokes.some((s) => s.id === action.stroke.id)) {
+        slot.strokes.push(action.stroke);
+        slot.strokes.sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+      }
+      this._redrawSlotStrokes(slot);
+      hist.undo.push(action);
+      this._emitHistoryChange();
+      try {
+        await this._enqueueStrokeIo(() => saveStroke(action.stroke));
+        this.onSaveState('Kaydedildi (ileri alındı)');
+      } catch (_) {
+        this.onSaveState('Kayıt hatası', true);
+      }
+    } else if (action.type === 'erase') {
+      const delIds = new Set(action.strokes.map((s) => s.id));
+      slot.strokes = slot.strokes.filter((s) => !delIds.has(s.id));
+      this._redrawSlotStrokes(slot);
+      hist.undo.push(action);
+      this._emitHistoryChange();
+      try {
+        await this._enqueueStrokeIo(async () => {
+          for (const st of action.strokes) {
+            await deleteStroke(st.id);
+          }
+        });
+        this.onSaveState('Kaydedildi (silme ileri alındı)');
+      } catch (_) {
+        this.onSaveState('Silme hatası', true);
+      }
     }
   }
 
@@ -736,14 +925,14 @@ export class DocumentViewer {
     const slot = this.slots[this.currentPage];
     if (!slot) return;
     slot.strokes = [];
-    if (slot.pxW > 0 && slot.pxH > 0) {
-      slot.inkCanvas.getContext('2d').clearRect(0, 0, slot.pxW, slot.pxH);
-    }
+    this.historyByPage.delete(this.currentPage);
+    this._redrawSlotStrokes(slot);
+    this._emitHistoryChange();
     await this._enqueueStrokeIo(() => clearStrokesByPage(this.docId, this.currentPage));
     this.onSaveState('Sayfa temizlendi');
   }
 
-  // --- Kalem Girişi (D1) ---
+  // --- Kalem & Silgi Girişi (D1) ---
   _isPenAllowed(ev) {
     if (ev.pointerType === 'pen') return true;
     if (this.allowMouseDraw && ev.pointerType === 'mouse' && ev.button === 0 && !this.listenMode) {
@@ -753,19 +942,62 @@ export class DocumentViewer {
     return false;
   }
 
-  _eventToNormPoint(ev, slot) {
-    const rect = slot.inkCanvas.getBoundingClientRect();
+  _eventToNormPointWithRect(ev, rect) {
     const x = rect.width > 0 ? Math.min(1, Math.max(0, (ev.clientX - rect.left) / rect.width)) : 0;
     const y = rect.height > 0 ? Math.min(1, Math.max(0, (ev.clientY - rect.top) / rect.height)) : 0;
     const pressure = typeof ev.pressure === 'number' && ev.pressure > 0 ? ev.pressure : 0.5;
     return [x, y, pressure, Date.now()];
   }
 
+  _eraseAtPoint(slot, xNorm, yNorm, rect) {
+    if (!slot || !this.activeEraser) return;
+    const hits = findStrokesHitByEraser(slot.strokes, xNorm, yNorm, rect.width, rect.height, 14);
+    if (hits.length === 0) return;
+
+    const hitIds = new Set(hits.map((h) => h.id));
+    slot.strokes = slot.strokes.filter((s) => !hitIds.has(s.id));
+    for (const h of hits) {
+      if (!this.activeEraser.removedIds.has(h.id)) {
+        this.activeEraser.removedIds.add(h.id);
+        this.activeEraser.removed.push(h);
+      }
+    }
+    this._redrawSlotStrokes(slot);
+  }
+
+  async _finishActiveEraser() {
+    const er = this.activeEraser;
+    if (!er) return;
+    this.activeEraser = null;
+    try {
+      er.slot.inkCanvas.releasePointerCapture(er.pointerId);
+    } catch (_) {}
+
+    if (er.removed.length === 0) return;
+
+    const hist = this._getPageHistory(er.page);
+    hist.undo.push({ type: 'erase', strokes: er.removed });
+    hist.redo = [];
+    this._emitHistoryChange();
+
+    this.onSaveState('Kaydediliyor...');
+    try {
+      await this._enqueueStrokeIo(async () => {
+        for (const st of er.removed) {
+          await deleteStroke(st.id);
+        }
+      });
+      this.onSaveState('Kaydedildi');
+    } catch (_) {
+      this.onSaveState('Silme hatası', true);
+    }
+  }
+
   _bindInkCanvasEvents(slot) {
     const canvas = slot.inkCanvas;
 
     canvas.addEventListener('pointerdown', (ev) => {
-      // Dinle modunda tek dokunuşla çizginin sesine git
+      // Dinle modunda parmakla/fareyle tek dokunuş çizginin sesine gider
       if (this.listenMode && ev.pointerType !== 'pen') {
         ev.preventDefault();
         this._handleStrokeTapLookup(ev, slot);
@@ -777,9 +1009,11 @@ export class DocumentViewer {
       ev.preventDefault();
       ev.stopPropagation();
 
-      // Avuç içi veya önceki yarım kalmış çizim varsa temizle
       if (this.activeStroke) {
         this._finishActiveStroke(false);
+      }
+      if (this.activeEraser) {
+        this._finishActiveEraser();
       }
 
       this._cancelTouchGestures();
@@ -790,37 +1024,88 @@ export class DocumentViewer {
         canvas.setPointerCapture(ev.pointerId);
       } catch (_) {}
 
-      const useFreehand = this.inkMode === 'perfect-freehand' && isFreehandAvailable();
-      const modeUsed = useFreehand ? 'perfect-freehand' : 'raw';
+      const rect = canvas.getBoundingClientRect();
+
+      // Silgi aracı
+      if (this.tool === 'eraser') {
+        this.activeEraser = {
+          page: slot.pageNum,
+          slot,
+          pointerId: ev.pointerId,
+          rect,
+          removed: [],
+          removedIds: new Set(),
+        };
+        const pt = this._eventToNormPointWithRect(ev, rect);
+        this._eraseAtPoint(slot, pt[0], pt[1], rect);
+        return;
+      }
+
+      // Kalem / Fosforlu çizimi (tek çizim motoru: perfect-freehand)
+      const modeUsed = isFreehandAvailable() ? 'perfect-freehand' : 'quadratic-fallback';
       this.metrics.d1.modesUsed.add(modeUsed);
 
-      const pt = this._eventToNormPoint(ev, slot);
+      const pt = this._eventToNormPointWithRect(ev, rect);
+      this.predictedPoints = null;
       this.activeStroke = {
         id: `str-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         docId: this.docId,
         page: slot.pageNum,
         slot,
+        rect,
         pointerId: ev.pointerId,
+        tool: this.tool,
         color: this.penColor,
-        size: this.penSize,
+        widthMm: this.penWidthMm,
         mode: modeUsed,
         createdAt: pt[3],
         startEpochMs: pt[3],
         endEpochMs: pt[3],
         points: [pt],
-        renderedRawIdx: 0,
       };
 
-      if (modeUsed === 'perfect-freehand') {
-        this.liveCanvas.width = slot.pxW;
-        this.liveCanvas.height = slot.pxH;
-        slot.el.appendChild(this.liveCanvas);
+      if (this.tool === 'highlighter') {
+        // Fosforlu canlı çizimi hlCanvas üstünde: anlık görüntü al, üst üste koyulaşmaz
+        this._ensureHlCanvas(slot);
+        if (this.hlSnapshotCanvas.width !== slot.pxW || this.hlSnapshotCanvas.height !== slot.pxH) {
+          this.hlSnapshotCanvas.width = slot.pxW;
+          this.hlSnapshotCanvas.height = slot.pxH;
+        }
+        this.hlSnapshotCtx.clearRect(0, 0, slot.pxW, slot.pxH);
+        this.hlSnapshotCtx.drawImage(slot.hlCanvas, 0, 0);
+      } else {
+        // Kalem canlı çizimi desynchronized liveCanvas üstünde
+        if (this.liveCanvas.width !== slot.pxW || this.liveCanvas.height !== slot.pxH) {
+          this.liveCanvas.width = slot.pxW;
+          this.liveCanvas.height = slot.pxH;
+        } else if (this.liveCtx) {
+          this.liveCtx.clearRect(0, 0, this.liveCanvas.width, this.liveCanvas.height);
+        }
+        if (this.liveCanvas.parentElement !== slot.el) {
+          slot.el.appendChild(this.liveCanvas);
+        }
+        this.liveCanvas.classList.remove('hidden');
       }
 
       this._queueRenderAndMeasure(normalizeEventTimeStamp(ev));
     });
 
     canvas.addEventListener('pointermove', (ev) => {
+      // Silgi hareketi
+      if (this.activeEraser && ev.pointerId === this.activeEraser.pointerId) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        const coalesced =
+          typeof ev.getCoalescedEvents === 'function' ? ev.getCoalescedEvents() : null;
+        const list = coalesced && coalesced.length > 0 ? coalesced : [ev];
+        const rect = this.activeEraser.rect;
+        for (let i = 0; i < list.length; i++) {
+          const pt = this._eventToNormPointWithRect(list[i], rect);
+          this._eraseAtPoint(this.activeEraser.slot, pt[0], pt[1], rect);
+        }
+        return;
+      }
+
       // pointerdown olmadan kalem hareketi geldiyse kopan çizgi olarak say
       if (!this.activeStroke) {
         if (ev.pointerType === 'pen' && (ev.buttons > 0 || ev.pressure > 0)) {
@@ -839,6 +1124,7 @@ export class DocumentViewer {
       ev.preventDefault();
       ev.stopPropagation();
 
+      const rect = this.activeStroke.rect;
       const coalesced =
         typeof ev.getCoalescedEvents === 'function' ? ev.getCoalescedEvents() : null;
       const list = coalesced && coalesced.length > 0 ? coalesced : [ev];
@@ -848,10 +1134,28 @@ export class DocumentViewer {
 
       const tsSource = list[0] && list[0].timeStamp > 0 ? list[0] : ev;
       const earliestTs = normalizeEventTimeStamp(tsSource);
+      const pts = this.activeStroke.points;
       for (let i = 0; i < list.length; i++) {
-        const pt = this._eventToNormPoint(list[i], this.activeStroke.slot);
-        this.activeStroke.points.push(pt);
+        const pt = this._eventToNormPointWithRect(list[i], rect);
+        pts.push(pt);
         this.activeStroke.endEpochMs = pt[3];
+      }
+
+      // Tahmin noktaları (yalnızca canlı çizimde gösterilir, kaydedilmez)
+      if (typeof ev.getPredictedEvents === 'function') {
+        const predicted = ev.getPredictedEvents();
+        if (predicted && predicted.length > 0) {
+          const count = Math.min(2, predicted.length);
+          const arr = new Array(count);
+          for (let i = 0; i < count; i++) {
+            arr[i] = this._eventToNormPointWithRect(predicted[i], rect);
+          }
+          this.predictedPoints = arr;
+        } else {
+          this.predictedPoints = null;
+        }
+      } else {
+        this.predictedPoints = null;
       }
 
       this._queueRenderAndMeasure(earliestTs);
@@ -859,6 +1163,12 @@ export class DocumentViewer {
 
     canvas.addEventListener('pointerup', (ev) => {
       if (ev.pointerType === 'pen') this.brokenMoveFlag = false;
+      if (this.activeEraser && ev.pointerId === this.activeEraser.pointerId) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        this._finishActiveEraser();
+        return;
+      }
       if (!this.activeStroke || ev.pointerId !== this.activeStroke.pointerId) return;
       ev.preventDefault();
       ev.stopPropagation();
@@ -866,6 +1176,10 @@ export class DocumentViewer {
     });
 
     canvas.addEventListener('pointercancel', (ev) => {
+      if (this.activeEraser && ev.pointerId === this.activeEraser.pointerId) {
+        this._finishActiveEraser();
+        return;
+      }
       if (!this.activeStroke || ev.pointerId !== this.activeStroke.pointerId) return;
       if (ev.pointerType === 'pen') {
         this.metrics.d1.pointerCancelCount += 1;
@@ -892,12 +1206,17 @@ export class DocumentViewer {
       this._paintActiveStrokeFrame();
 
       if (this.pendingLatencyTs !== null) {
-        const dt = performance.now() - this.pendingLatencyTs;
+        const now = performance.now();
+        const dt = now - this.pendingLatencyTs;
         if (dt >= 0) {
           this.metrics.recordLatencyMs(dt);
         }
         this.pendingLatencyTs = null;
-        this.onLatencyUpdate();
+        // Çizim sırasında her karede DOM güncellemesini önle (gecikme koruması)
+        if (now - this.lastLatencyUiTs >= LATENCY_UI_THROTTLE_MS) {
+          this.lastLatencyUiTs = now;
+          this.onLatencyUpdate();
+        }
       }
     });
   }
@@ -908,21 +1227,17 @@ export class DocumentViewer {
     const slot = st.slot;
     if (!slot || slot.pxW <= 0 || slot.pxH <= 0) return;
 
-    if (st.mode === 'perfect-freehand' && isFreehandAvailable()) {
-      const ctx = this.liveCanvas.getContext('2d');
-      ctx.clearRect(0, 0, this.liveCanvas.width, this.liveCanvas.height);
-      drawStroke(ctx, st, slot.pxW, slot.pxH);
+    if (st.tool === 'highlighter') {
+      const hlCtx = slot.hlCtx || this._ensureHlCanvas(slot);
+      if (!hlCtx) return;
+      hlCtx.clearRect(0, 0, slot.pxW, slot.pxH);
+      hlCtx.drawImage(this.hlSnapshotCanvas, 0, 0);
+      drawStroke(hlCtx, st, slot.pxW, slot.pxH, this.predictedPoints);
     } else {
-      const ctx = slot.inkCanvas.getContext('2d');
-      const pts = st.points;
-      if (pts.length === 1 && st.renderedRawIdx === 0) {
-        drawStroke(ctx, st, slot.pxW, slot.pxH);
-      } else {
-        for (let i = Math.max(1, st.renderedRawIdx + 1); i < pts.length; i++) {
-          drawRawSegment(ctx, pts[i - 1], pts[i], st.color, st.size, slot.pxW, slot.pxH);
-        }
-        st.renderedRawIdx = pts.length - 1;
-      }
+      const ctx = this.liveCtx;
+      if (!ctx) return;
+      ctx.clearRect(0, 0, this.liveCanvas.width, this.liveCanvas.height);
+      drawStroke(ctx, st, slot.pxW, slot.pxH, this.predictedPoints);
     }
   }
 
@@ -930,6 +1245,7 @@ export class DocumentViewer {
     const st = this.activeStroke;
     if (!st) return;
     this.activeStroke = null;
+    this.predictedPoints = null;
     this.pendingLatencyTs = null;
     this.lastActiveDrawRafTs = null;
     if (this.drawRafId !== null) {
@@ -942,35 +1258,32 @@ export class DocumentViewer {
       slot.inkCanvas.releasePointerCapture(st.pointerId);
     } catch (_) {}
 
-    // Son kalan noktaları işle ve kalıcı tuvale aktar
-    if (st.mode === 'perfect-freehand' && isFreehandAvailable()) {
-      const inkCtx = slot.inkCanvas.getContext('2d');
-      drawStroke(inkCtx, st, slot.pxW, slot.pxH);
-      this.liveCanvas.width = 0;
-      this.liveCanvas.height = 0;
-      if (this.liveCanvas.parentElement) {
-        this.liveCanvas.parentElement.removeChild(this.liveCanvas);
+    // Kalıcı tuvale aktar (tahmin noktaları olmadan, canlı ile birebir aynı çizim)
+    if (slot.pxW > 0 && slot.pxH > 0) {
+      if (st.tool === 'highlighter') {
+        const hlCtx = slot.hlCtx || this._ensureHlCanvas(slot);
+        if (hlCtx) {
+          hlCtx.clearRect(0, 0, slot.pxW, slot.pxH);
+          hlCtx.drawImage(this.hlSnapshotCanvas, 0, 0);
+          drawStroke(hlCtx, st, slot.pxW, slot.pxH, null);
+        }
+      } else {
+        const inkCtx = slot.inkCtx || slot.inkCanvas.getContext('2d');
+        slot.inkCtx = inkCtx;
+        drawStroke(inkCtx, st, slot.pxW, slot.pxH, null);
+        this._hideLiveCanvas(false);
       }
     } else {
-      const inkCtx = slot.inkCanvas.getContext('2d');
-      const pts = st.points;
-      if (slot.pxW > 0 && slot.pxH > 0) {
-        if (pts.length === 1 && st.renderedRawIdx === 0) {
-          drawStroke(inkCtx, st, slot.pxW, slot.pxH);
-        } else {
-          for (let i = Math.max(1, st.renderedRawIdx + 1); i < pts.length; i++) {
-            drawRawSegment(inkCtx, pts[i - 1], pts[i], st.color, st.size, slot.pxW, slot.pxH);
-          }
-        }
-      }
+      this._hideLiveCanvas(false);
     }
 
     const record = {
       id: st.id,
       docId: st.docId,
       page: st.page,
+      tool: st.tool,
       color: st.color,
-      size: st.size,
+      widthMm: st.widthMm,
       mode: st.mode,
       createdAt: st.createdAt,
       startEpochMs: st.startEpochMs,
@@ -979,8 +1292,15 @@ export class DocumentViewer {
     };
 
     slot.strokes.push(record);
+
+    const hist = this._getPageHistory(st.page);
+    hist.undo.push({ type: 'add', stroke: record });
+    hist.redo = [];
+    this._emitHistoryChange();
+
     this.metrics.d1.strokesCompleted += 1;
     this.metrics.d1.pointsRecorded += record.points.length;
+    this.lastLatencyUiTs = performance.now();
     this.onLatencyUpdate();
 
     this.onSaveState('Kaydediliyor...');
@@ -1062,7 +1382,7 @@ export class DocumentViewer {
     // Parmak (touch) pointer olayları: 1 parmak kaydırır/uzun basar, 2 parmak yakınlaştırır
     vp.addEventListener('pointerdown', (ev) => {
       if (ev.pointerType !== 'touch') return;
-      if (this.activeStroke) return; // Kalem çiziyorken avuç içi reddi
+      if (this.activeStroke || this.activeEraser) return; // Avuç içi reddi
       if (ev.target && ev.target.closest && ev.target.closest('.star-pin')) return;
 
       if (this.inertiaRafId) {
@@ -1092,11 +1412,11 @@ export class DocumentViewer {
         const snapY = ev.clientY;
         this.longPressTimer = setTimeout(() => {
           this.longPressTimer = null;
-          if (this.touches.size === 1 && !this.activeStroke) {
+          if (this.touches.size === 1 && !this.activeStroke && !this.activeEraser) {
             const t = this.touches.values().next().value;
             if (t && !t.moved) {
               this._handleStrokeTapLookup({ clientX: snapX, clientY: snapY }, slot);
-              t.moved = true; // Bırakınca fazladan işlem yapmasın
+              t.moved = true;
             }
           }
         }, 500);
@@ -1119,7 +1439,7 @@ export class DocumentViewer {
 
     vp.addEventListener('pointermove', (ev) => {
       if (ev.pointerType !== 'touch') return;
-      if (this.activeStroke) return;
+      if (this.activeStroke || this.activeEraser) return;
       const rec = this.touches.get(ev.pointerId);
       if (!rec) return;
 
@@ -1139,7 +1459,10 @@ export class DocumentViewer {
       if (this.touches.size === 2 && this.pinchState) {
         const pts = Array.from(this.touches.values());
         const dist = Math.hypot(pts[1].x - pts[0].x, pts[1].y - pts[0].y) || 1;
-        const scale = Math.min(3 / this.pinchState.startZoom, Math.max(0.5 / this.pinchState.startZoom, dist / this.pinchState.startDist));
+        const scale = Math.min(
+          3 / this.pinchState.startZoom,
+          Math.max(0.5 / this.pinchState.startZoom, dist / this.pinchState.startDist)
+        );
         this.pinchState.currentScale = scale;
         this.pagesContainerEl.style.transform = `scale(${scale})`;
       } else if (this.touches.size === 1 && rec.moved) {
@@ -1172,7 +1495,6 @@ export class DocumentViewer {
         return;
       }
 
-      // 1 parmak kaydırma bittiğinde hafif atalet uygula
       if (rec && rec.moved && this.touches.size === 0) {
         let { vx, vy } = this.scrollVelocity;
         if (Math.abs(vx) > 1.5 || Math.abs(vy) > 1.5) {
@@ -1201,6 +1523,9 @@ export class DocumentViewer {
       if (Math.abs(nextBase - this.basePageWidth) > 40) {
         if (this.activeStroke) {
           this._finishActiveStroke(false);
+        }
+        if (this.activeEraser) {
+          this._finishActiveEraser();
         }
         this.basePageWidth = nextBase;
         for (let i = 1; i <= this.numPages; i++) {
