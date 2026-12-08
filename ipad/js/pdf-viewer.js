@@ -91,6 +91,8 @@ export class DocumentViewer {
     this.renderedPages = new Set();
     this.allocatedPages = new Set();
     this.starsByPage = new Map(); // pageNum -> [star]
+    this._visibleUpdateSeq = 0;
+    this._strokeIoChain = Promise.resolve();
 
     // Tek ortak canlı çizim tuvali (sadece perfect-freehand aktif çizim sırasında)
     this.liveCanvas = document.createElement('canvas');
@@ -167,7 +169,16 @@ export class DocumentViewer {
     await this.jumpToPage(this.numPages);
   }
 
+  _enqueueStrokeIo(fn) {
+    const next = this._strokeIoChain.catch(() => {}).then(fn);
+    this._strokeIoChain = next.catch(() => {});
+    return next;
+  }
+
   _destroyPdfDoc() {
+    if (this.activeStroke) {
+      this._finishActiveStroke(false);
+    }
     for (const pageNum of Array.from(new Set([...this.renderedPages, ...this.allocatedPages]))) {
       this._releaseSlot(pageNum);
     }
@@ -217,6 +228,7 @@ export class DocumentViewer {
         standardFontDataUrl: new URL('../vendor/pdfjs/standard_fonts/', import.meta.url).href,
         wasmUrl: new URL('../vendor/pdfjs/wasm/', import.meta.url).href,
         iccUrl: new URL('../vendor/pdfjs/iccs/', import.meta.url).href,
+        isEvalSupported: false,
       };
       if (openMode === 'objecturl-range') {
         blobUrl = URL.createObjectURL(file);
@@ -361,6 +373,7 @@ export class DocumentViewer {
       rendered: false,
       renderedZoom: 0,
       renderingZoom: 0,
+      pdfPage: null,
       renderTask: null,
       renderChain: Promise.resolve(),
       renderToken: 0,
@@ -423,6 +436,7 @@ export class DocumentViewer {
   }
 
   async updateVisiblePages() {
+    const seq = ++this._visibleUpdateSeq;
     const cur = this._findCurrentPageFromScroll();
     if (cur !== this.currentPage) {
       this.currentPage = cur;
@@ -444,6 +458,7 @@ export class DocumentViewer {
     // Önce aktif sayfa, sonra komşuları (±1) çiz
     const order = [cur, cur + 1, cur - 1].filter((p) => wanted.has(p));
     for (const p of order) {
+      if (seq !== this._visibleUpdateSeq) return;
       await this._renderSlot(p);
     }
   }
@@ -451,6 +466,9 @@ export class DocumentViewer {
   _releaseSlot(pageNum) {
     const slot = this.slots[pageNum];
     if (!slot) return;
+    if (this.activeStroke && this.activeStroke.page === pageNum) {
+      this._finishActiveStroke(false);
+    }
     slot.renderToken += 1;
     slot.renderingZoom = 0;
     slot.activeRenderPromise = null;
@@ -459,6 +477,12 @@ export class DocumentViewer {
         slot.renderTask.cancel();
       } catch (_) {}
       slot.renderTask = null;
+    }
+    if (slot.pdfPage) {
+      try {
+        slot.pdfPage.cleanup();
+      } catch (_) {}
+      slot.pdfPage = null;
     }
     slot.pdfCanvas.width = 0;
     slot.pdfCanvas.height = 0;
@@ -512,7 +536,15 @@ export class DocumentViewer {
       if (this.pdfDoc) {
         try {
           pdfPage = await this.pdfDoc.getPage(pageNum);
-          if (slot.renderToken !== myToken) return false;
+          if (slot.renderToken !== myToken) {
+            if (!slot.pdfPage) {
+              try {
+                pdfPage.cleanup();
+              } catch (_) {}
+            }
+            return false;
+          }
+          slot.pdfPage = pdfPage;
           const vp1 = pdfPage.getViewport({ scale: 1 });
           slot.aspect = vp1.height / vp1.width;
         } catch (err) {
@@ -578,6 +610,8 @@ export class DocumentViewer {
       slot.inkCanvas.width = pxW;
       slot.inkCanvas.height = pxH;
       try {
+        await this._strokeIoChain.catch(() => {});
+        if (slot.renderToken !== myToken) return false;
         const strokes = await getStrokesByPage(this.docId, pageNum);
         if (slot.renderToken !== myToken) return false;
         slot.strokes = strokes || [];
@@ -647,6 +681,9 @@ export class DocumentViewer {
   async setZoom(newZoom, focalClientX = null, focalClientY = null) {
     const clamped = Math.min(3.0, Math.max(0.5, Math.round(newZoom * 100) / 100));
     if (clamped === this.zoom) return;
+    if (this.activeStroke) {
+      this._finishActiveStroke(false);
+    }
 
     const oldZoom = this.zoom;
     const ratio = clamped / oldZoom;
@@ -688,7 +725,7 @@ export class DocumentViewer {
       redrawAllStrokes(ctx, slot.strokes, slot.pxW, slot.pxH);
     }
     try {
-      await deleteStroke(removed.id);
+      await this._enqueueStrokeIo(() => deleteStroke(removed.id));
       this.onSaveState('Kaydedildi (geri alındı)');
     } catch (err) {
       this.onSaveState('Silme hatası', true);
@@ -702,7 +739,7 @@ export class DocumentViewer {
     if (slot.pxW > 0 && slot.pxH > 0) {
       slot.inkCanvas.getContext('2d').clearRect(0, 0, slot.pxW, slot.pxH);
     }
-    await clearStrokesByPage(this.docId, this.currentPage);
+    await this._enqueueStrokeIo(() => clearStrokesByPage(this.docId, this.currentPage));
     this.onSaveState('Sayfa temizlendi');
   }
 
@@ -718,8 +755,8 @@ export class DocumentViewer {
 
   _eventToNormPoint(ev, slot) {
     const rect = slot.inkCanvas.getBoundingClientRect();
-    const x = Math.min(1, Math.max(0, (ev.clientX - rect.left) / rect.width));
-    const y = Math.min(1, Math.max(0, (ev.clientY - rect.top) / rect.height));
+    const x = rect.width > 0 ? Math.min(1, Math.max(0, (ev.clientX - rect.left) / rect.width)) : 0;
+    const y = rect.height > 0 ? Math.min(1, Math.max(0, (ev.clientY - rect.top) / rect.height)) : 0;
     const pressure = typeof ev.pressure === 'number' && ev.pressure > 0 ? ev.pressure : 0.5;
     return [x, y, pressure, Date.now()];
   }
@@ -809,7 +846,8 @@ export class DocumentViewer {
         this.metrics.d1.coalescedMultiCount += 1;
       }
 
-      const earliestTs = normalizeEventTimeStamp(list[0]);
+      const tsSource = list[0] && list[0].timeStamp > 0 ? list[0] : ev;
+      const earliestTs = normalizeEventTimeStamp(tsSource);
       for (let i = 0; i < list.length; i++) {
         const pt = this._eventToNormPoint(list[i], this.activeStroke.slot);
         this.activeStroke.points.push(pt);
@@ -828,11 +866,11 @@ export class DocumentViewer {
     });
 
     canvas.addEventListener('pointercancel', (ev) => {
+      if (!this.activeStroke || ev.pointerId !== this.activeStroke.pointerId) return;
       if (ev.pointerType === 'pen') {
         this.metrics.d1.pointerCancelCount += 1;
         this.onLatencyUpdate();
       }
-      if (!this.activeStroke || ev.pointerId !== this.activeStroke.pointerId) return;
       this._finishActiveStroke(true);
     });
   }
@@ -855,7 +893,9 @@ export class DocumentViewer {
 
       if (this.pendingLatencyTs !== null) {
         const dt = performance.now() - this.pendingLatencyTs;
-        this.metrics.recordLatencyMs(Math.max(0, dt));
+        if (dt >= 0) {
+          this.metrics.recordLatencyMs(dt);
+        }
         this.pendingLatencyTs = null;
         this.onLatencyUpdate();
       }
@@ -914,8 +954,14 @@ export class DocumentViewer {
     } else {
       const inkCtx = slot.inkCanvas.getContext('2d');
       const pts = st.points;
-      for (let i = Math.max(1, st.renderedRawIdx + 1); i < pts.length; i++) {
-        drawRawSegment(inkCtx, pts[i - 1], pts[i], st.color, st.size, slot.pxW, slot.pxH);
+      if (slot.pxW > 0 && slot.pxH > 0) {
+        if (pts.length === 1 && st.renderedRawIdx === 0) {
+          drawStroke(inkCtx, st, slot.pxW, slot.pxH);
+        } else {
+          for (let i = Math.max(1, st.renderedRawIdx + 1); i < pts.length; i++) {
+            drawRawSegment(inkCtx, pts[i - 1], pts[i], st.color, st.size, slot.pxW, slot.pxH);
+          }
+        }
       }
     }
 
@@ -939,7 +985,7 @@ export class DocumentViewer {
 
     this.onSaveState('Kaydediliyor...');
     try {
-      await saveStroke(record);
+      await this._enqueueStrokeIo(() => saveStroke(record));
       this.onSaveState(wasCanceled ? 'Kaydedildi (iptal sonrası)' : 'Kaydedildi');
     } catch (err) {
       this.onSaveState('Kayıt hatası!', true);
@@ -1153,6 +1199,9 @@ export class DocumentViewer {
     window.addEventListener('resize', () => {
       const nextBase = this._computeBaseWidth();
       if (Math.abs(nextBase - this.basePageWidth) > 40) {
+        if (this.activeStroke) {
+          this._finishActiveStroke(false);
+        }
         this.basePageWidth = nextBase;
         for (let i = 1; i <= this.numPages; i++) {
           const slot = this.slots[i];

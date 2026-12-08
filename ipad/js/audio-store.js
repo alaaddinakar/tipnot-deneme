@@ -31,6 +31,11 @@ function getOpfsWorker() {
     else entry.reject(new Error(error || 'OPFS Worker hatası'));
   };
   workerInstance.onerror = (err) => {
+    const broken = workerInstance;
+    workerInstance = null;
+    try {
+      if (broken) broken.terminate();
+    } catch (_) {}
     for (const [, entry] of workerPending) {
       entry.reject(new Error(err.message || 'OPFS Worker çöktü'));
     }
@@ -131,8 +136,13 @@ export async function writeAudioSegment(dosya, blob) {
       const dir = await getAudioDirMain();
       const fh = await dir.getFileHandle(dosya, { create: true });
       const writable = await fh.createWritable();
-      await writable.write(buf);
-      await writable.close();
+      try {
+        await writable.write(buf);
+        await writable.close();
+      } catch (writeErr) {
+        await writable.abort().catch(() => {});
+        throw writeErr;
+      }
       return { backend: 'opfs-writable', bytes: buf.byteLength };
     } catch (err) {
       capabilities.notes.push('opfs-writable yazma hatası, yedek deneniyor: ' + err.message);

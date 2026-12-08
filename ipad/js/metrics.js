@@ -272,6 +272,9 @@ export class MetricsTracker {
     this.d1.strokesCompleted = 0;
     this.d1.pointsRecorded = 0;
     this.d1.coalescedMultiCount = 0;
+    this.d1.mouseFallbackUsed = false;
+    this.d1.modesUsed.clear();
+    this.activeDrawFrameDeltas = [];
   }
 
   getD1Summary() {

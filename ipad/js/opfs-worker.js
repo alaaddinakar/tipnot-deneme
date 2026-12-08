@@ -10,7 +10,13 @@ async function getAudioDir() {
   return root.getDirectoryHandle(DIR_NAME, { create: true });
 }
 
-self.onmessage = async (event) => {
+let opQueue = Promise.resolve();
+
+self.onmessage = (event) => {
+  opQueue = opQueue.then(() => handleMessage(event)).catch(() => {});
+};
+
+async function handleMessage(event) {
   const { id, op, filename, buffer } = event.data || {};
   try {
     if (op === 'probe') {

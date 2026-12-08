@@ -81,6 +81,7 @@ export class AudioRecorderManager {
     this.segments = [];
     this.currentPlayObjectUrl = null;
     this.currentPlayingDosya = null;
+    this._playSeq = 0;
 
     this._bindVisibilityListener();
   }
@@ -198,9 +199,8 @@ export class AudioRecorderManager {
     }
     this.state = 'recording';
     this.onStateChange(this.state);
-    await this.acquireWakeLock();
-    if (this.state !== 'recording') return;
     this._startNextSegment(false);
+    await this.acquireWakeLock();
   }
 
   stopRecording() {
@@ -235,9 +235,10 @@ export class AudioRecorderManager {
     const kayitId = this.kayitId;
     const siraNum = this.sira;
     const siraStr = String(siraNum).padStart(3, '0');
-    const startEpochMs = Date.now();
+    let startEpochMs = Date.now();
     const ext = this.mimePick.ext || 'mp4';
     const dosya = `seg-${kayitId}-${siraStr}-${startEpochMs}.${ext}`;
+    const recStream = this.stream;
 
     const chunks = [];
     let stopReason = null;
@@ -274,6 +275,8 @@ export class AudioRecorderManager {
 
     rec.onstart = () => {
       if (this.recorder !== rec) return;
+      startEpochMs = Date.now();
+      this.currentSegmentStartMs = startEpochMs;
       if (isRotation && this.rotateStopPerf !== null) {
         const gapMs = Math.max(0, performance.now() - this.rotateStopPerf);
         this.rotateStopPerf = null;
@@ -294,7 +297,8 @@ export class AudioRecorderManager {
       const isCurrent = this.recorder === rec;
       const bitisEpochMs = Date.now();
 
-      const blob = new Blob(chunks, { type: actualMime });
+      const finalMime = rec.mimeType || (chunks[0] && chunks[0].type) || actualMime;
+      const blob = new Blob(chunks, { type: finalMime });
       chunks.length = 0;
       const segInfo = {
         kayitId,
@@ -302,13 +306,17 @@ export class AudioRecorderManager {
         baslangicEpochMs: startEpochMs,
         bitisEpochMs,
         dosya,
-        mimeType: actualMime,
+        mimeType: finalMime,
         bytes: blob.size,
       };
 
       // Parçayı hemen arka planda diske yaz (bir sonraki parçanın başlangıcını geciktirme)
       if (blob.size > 0) {
         this._persistSegment(segInfo, blob);
+      } else if (bitisEpochMs - startEpochMs >= 1000) {
+        const emptyMsg = `Ses parçası boş (0 bayt) üretildi: ${dosya}`;
+        this.metrics.recordRedAlert(emptyMsg);
+        this.onRedAlert(emptyMsg);
       }
 
       if (reason === 'rotate' && isCurrent && this.state === 'recording') {
@@ -321,6 +329,10 @@ export class AudioRecorderManager {
         if (isCurrent) {
           this.currentSegmentStartMs = null;
           this._cleanupStream();
+        } else if (recStream && recStream !== this.stream) {
+          for (const t of recStream.getTracks()) {
+            try { t.stop(); } catch (_) {}
+          }
         }
       } else if (isCurrent && this.state === 'recording') {
         // Biz istemeden durdu -> BÜYÜK KIRMIZI UYARI!
@@ -354,8 +366,10 @@ export class AudioRecorderManager {
       this.segments = await getAllSegments();
       this.onSegmentsChange(this.segments);
     } catch (err) {
-      this.onToast('Parça diske yazılamadı: ' + (err.message || err));
-      this.metrics.recordRedAlert('Disk yazma hatası: ' + (err.message || err));
+      const msg = 'Parça diske yazılamadı: ' + (err.message || err);
+      this.onToast(msg);
+      this.metrics.recordRedAlert(msg);
+      this.onRedAlert(msg);
     }
   }
 
@@ -536,7 +550,10 @@ export class AudioRecorderManager {
           const trackAlive = Boolean(
             this.audioTrack && this.audioTrack.readyState === 'live' && !this.audioTrack.muted
           );
-          const recAlive = Boolean(this.recorder && this.recorder.state === 'recording');
+          const isRotating = Boolean(
+            this.activeSegment && this.activeSegment.getStopReason() === 'rotate'
+          );
+          const recAlive = isRotating || Boolean(this.recorder && this.recorder.state === 'recording');
           const survived = this.state === 'recording' && trackAlive && recAlive;
 
           this.metrics.recordVisibilityEvent({
@@ -548,9 +565,11 @@ export class AudioRecorderManager {
           });
 
           if (!survived) {
-            this._handleUnexpectedInterruption(
-              `Sayfa ${Math.round(hiddenMs / 1000)} sn gizlendi/kilitlendi ve dönüldüğünde kayıt kesilmişti.`
-            );
+            if (this.state !== 'idle') {
+              this._handleUnexpectedInterruption(
+                `Sayfa ${Math.round(hiddenMs / 1000)} sn gizlendi/kilitlendi ve dönüldüğünde kayıt kesilmişti.`
+              );
+            }
           } else {
             this.onToast(`Arka plandan dönüldü (${Math.round(hiddenMs / 1000)} sn) — kayıt sürüyor`);
           }
@@ -587,29 +606,36 @@ export class AudioRecorderManager {
   }
 
   async playSegment(seg, offsetSec = 0) {
+    const seq = ++this._playSeq;
     try {
       if (this.currentPlayingDosya !== seg.dosya || !this.audioEl.src) {
         const file = await readAudioSegment(seg.dosya, seg.mimeType, seg.storageBackend);
+        if (seq !== this._playSeq) return false;
         if (this.currentPlayObjectUrl) {
           URL.revokeObjectURL(this.currentPlayObjectUrl);
         }
         this.currentPlayObjectUrl = URL.createObjectURL(file);
         this.currentPlayingDosya = seg.dosya;
         this.audioEl.src = this.currentPlayObjectUrl;
+        this.audioEl.load();
 
         await new Promise((resolve) => {
-          if (this.audioEl.readyState >= 1) {
-            resolve();
-            return;
-          }
+          let settled = false;
           const done = () => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
             this.audioEl.removeEventListener('loadedmetadata', done);
+            this.audioEl.removeEventListener('canplay', done);
             this.audioEl.removeEventListener('error', done);
             resolve();
           };
+          const timer = setTimeout(done, 5000);
           this.audioEl.addEventListener('loadedmetadata', done);
+          this.audioEl.addEventListener('canplay', done);
           this.audioEl.addEventListener('error', done);
         });
+        if (seq !== this._playSeq) return false;
       }
 
       const dur = Number.isFinite(this.audioEl.duration) ? this.audioEl.duration : null;
@@ -619,10 +645,18 @@ export class AudioRecorderManager {
       } catch (_) {}
 
       await this.audioEl.play().catch(() => {});
+      if (seq !== this._playSeq) return false;
+      if (targetSec > 0 && Math.abs((this.audioEl.currentTime || 0) - targetSec) > 1.5) {
+        try {
+          this.audioEl.currentTime = targetSec;
+        } catch (_) {}
+      }
       this.onPlaybackChange(seg, targetSec);
       return true;
     } catch (err) {
-      this.onToast('Parça çalınamadı: ' + (err.message || err));
+      if (seq === this._playSeq) {
+        this.onToast('Parça çalınamadı: ' + (err.message || err));
+      }
       return false;
     }
   }
@@ -647,6 +681,15 @@ export class AudioRecorderManager {
   }
 
   async removeSegment(dosya) {
+    if (this.currentPlayingDosya === dosya) {
+      try { this.audioEl.pause(); } catch (_) {}
+      this.audioEl.removeAttribute('src');
+      if (this.currentPlayObjectUrl) {
+        URL.revokeObjectURL(this.currentPlayObjectUrl);
+        this.currentPlayObjectUrl = null;
+      }
+      this.currentPlayingDosya = null;
+    }
     await deleteAudioSegment(dosya);
     await deleteSegmentMeta(dosya);
     this.segments = await getAllSegments().catch(() => []);

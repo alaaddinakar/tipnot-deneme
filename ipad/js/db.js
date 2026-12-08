@@ -48,18 +48,48 @@ export function openDB() {
       }
     };
 
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error || new Error('IndexedDB açılamadı'));
+    req.onsuccess = () => {
+      const db = req.result;
+      db.onclose = () => {
+        dbPromise = null;
+      };
+      db.onversionchange = () => {
+        try {
+          db.close();
+        } catch (_) {}
+        dbPromise = null;
+      };
+      resolve(db);
+    };
+    req.onerror = () => {
+      dbPromise = null;
+      reject(req.error || new Error('IndexedDB açılamadı'));
+    };
+    req.onblocked = () => {
+      dbPromise = null;
+      reject(new Error('IndexedDB engellendi'));
+    };
   });
 
   return dbPromise;
 }
 
-function runTx(storeName, mode, fn) {
+function runTx(storeName, mode, fn, retried = false) {
   return openDB().then(
     (db) =>
       new Promise((resolve, reject) => {
-        const tx = db.transaction(storeName, mode);
+        let tx;
+        try {
+          tx = db.transaction(storeName, mode);
+        } catch (err) {
+          if (!retried && err && err.name === 'InvalidStateError') {
+            dbPromise = null;
+            resolve(runTx(storeName, mode, fn, true));
+            return;
+          }
+          reject(err);
+          return;
+        }
         const store = tx.objectStore(storeName);
         let result;
         try {
@@ -91,11 +121,22 @@ export function getStrokesByPage(docId, page) {
   });
 }
 
-export function clearStrokesByPage(docId, page) {
+export function clearStrokesByPage(docId, page, retried = false) {
   return openDB().then(
     (db) =>
       new Promise((resolve, reject) => {
-        const tx = db.transaction('strokes', 'readwrite');
+        let tx;
+        try {
+          tx = db.transaction('strokes', 'readwrite');
+        } catch (err) {
+          if (!retried && err && err.name === 'InvalidStateError') {
+            dbPromise = null;
+            resolve(clearStrokesByPage(docId, page, true));
+            return;
+          }
+          reject(err);
+          return;
+        }
         const idx = tx.objectStore('strokes').index('byDocPage');
         const req = idx.openKeyCursor([docId, page]);
         req.onsuccess = () => {
@@ -106,7 +147,8 @@ export function clearStrokesByPage(docId, page) {
           }
         };
         tx.oncomplete = () => resolve();
-        tx.onerror = () => reject(tx.error);
+        tx.onerror = () => reject(tx.error || new Error('IDB hata (strokes)'));
+        tx.onabort = () => reject(tx.error || new Error('IDB iptal (strokes)'));
       })
   );
 }
