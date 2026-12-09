@@ -101,6 +101,11 @@
           <span id="lblRecTimer" class="rec-timer">00:00</span>
         </div>
 
+        <label class="pill-btn pill-btn-audio-import" title="Ses Notları dosyasını ekle ve ⭐ saatine göre kes">
+          <span>Ses ekle</span>
+          <input id="inputAudioImport" type="file" accept="audio/*,.m4a,.mp3,.wav" hidden>
+        </label>
+
         <button id="btnStar" class="pill-btn pill-btn-star" type="button" title="Bu anı ve sayfayı ⭐ olarak işaretle">
           <svg class="ico" viewBox="0 0 24 24" aria-hidden="true">
             <path d="M12 3.2l2.6 5.5 6 .7-4.4 4.1 1.2 5.9L12 16.5l-5.4 2.9 1.2-5.9L3.4 9.4l6-.7L12 3.2z" fill="currentColor" stroke="currentColor" stroke-width="1.2" stroke-linejoin="round"/>
@@ -353,8 +358,31 @@
         <button class="icon-btn" data-close-modal="drawerRecordings" type="button" aria-label="Kapat">✕</button>
       </div>
       <div class="modal-body">
+        <div id="audioReminderBar" class="audio-reminder hidden" role="status"></div>
+
+        <div id="audioImportBox" class="audio-import-box hidden">
+          <div class="audio-import-head">
+            <strong id="audioImportFileName">Ses dosyası</strong>
+            <span id="audioImportDuration" class="lbl-muted"></span>
+          </div>
+          <div id="audioImportLongWarn" class="audio-import-warn hidden" role="alert"></div>
+          <div class="audio-import-row">
+            <span id="audioImportEstStart" class="lbl-inline"></span>
+            <label class="lbl-inline" for="inputAudioStartTime">
+              Başlangıç saatini düzelt:
+              <input id="inputAudioStartTime" class="input-time-hhmmss" type="text" inputmode="numeric" maxlength="8" placeholder="HH:MM:SS" aria-label="Başlangıç saatini düzelt (HH:MM:SS)">
+            </label>
+          </div>
+          <div id="audioImportPreview" class="hint-text"></div>
+          <div class="audio-import-actions">
+            <button id="btnAudioImportCut" class="btn btn-primary" type="button">⭐'lara göre kes ve kaydet</button>
+            <button id="btnAudioImportCancel" class="btn" type="button">İptal</button>
+          </div>
+        </div>
+
         <div class="export-bar">
           <div class="export-row">
+            <label class="btn btn-primary" for="inputAudioImport">Ses ekle</label>
             <label class="lbl-inline">
               Parça süresi:
               <select id="selSegmentSec" class="select-compact">
@@ -401,6 +429,6 @@
   </aside>
 
   <script type="module" src="./js/app.js"></script>
-<div style="position:fixed;left:12px;bottom:calc(env(safe-area-inset-bottom,0px) + 12px);font:700 18px -apple-system,sans-serif;color:#111;background:#ffd84a;padding:6px 12px;border-radius:10px;pointer-events:none;z-index:99">SÜRÜM k1</div>
+<div style="position:fixed;left:12px;bottom:calc(env(safe-area-inset-bottom,0px) + 12px);font:700 18px -apple-system,sans-serif;color:#111;background:#ffd84a;padding:6px 12px;border-radius:10px;pointer-events:none;z-index:99">SÜRÜM k2</div>
 </body>
 </html>

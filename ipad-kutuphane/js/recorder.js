@@ -99,6 +99,12 @@ export class AudioRecorderManager {
     }
   }
 
+  async reloadSegments() {
+    this.segments = await getAllSegments().catch(() => []);
+    this.onSegmentsChange(this.segments);
+    return this.segments;
+  }
+
   setSegmentDurationSec(sec) {
     const n = Math.max(10, Math.min(600, Number(sec) || 90));
     this.segmentDurationSec = n;
@@ -579,7 +585,15 @@ export class AudioRecorderManager {
   }
 
   // --- Oynatma ve Zaman Eşleştirme ---
-  findSegmentForEpoch(epochMs) {
+  findSegmentForEpoch(epochMs, starId = null) {
+    // 0) Doğrudan ⭐ kimliğiyle bağlı parça (içe aktarılan sesler)
+    if (starId) {
+      for (const seg of this.segments) {
+        if (Array.isArray(seg.starIds) && seg.starIds.includes(starId)) {
+          return { seg, offsetSec: Math.max(0, (epochMs - seg.baslangicEpochMs) / 1000) };
+        }
+      }
+    }
     // 1) Tam kapsayan parça
     for (const seg of this.segments) {
       if (epochMs >= seg.baslangicEpochMs && epochMs <= seg.bitisEpochMs) {
@@ -661,8 +675,8 @@ export class AudioRecorderManager {
     }
   }
 
-  async seekToEpochMs(epochMs) {
-    const match = this.findSegmentForEpoch(epochMs);
+  async seekToEpochMs(epochMs, starId = null) {
+    const match = this.findSegmentForEpoch(epochMs, starId);
     if (match) {
       return this.playSegment(match.seg, match.offsetSec);
     }

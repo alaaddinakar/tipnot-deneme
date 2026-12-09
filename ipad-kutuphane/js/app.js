@@ -1,7 +1,20 @@
 // TipNot iPad Not Uygulaması — Ana uygulama orkestrasyonu (D1 + D2 + D3)
 
-import { saveStar, deleteStar, getAllStars, countAllStrokes } from './db.js';
-import { initAudioStore } from './audio-store.js';
+import { saveStar, deleteStar, getAllStars, countAllStrokes, saveSegmentMeta, getAllDocs } from './db.js';
+import { initAudioStore, writeAudioSegment } from './audio-store.js';
+import {
+  TARGET_SAMPLE_RATE,
+  LONG_AUDIO_WARN_SEC,
+  computeEstimatedStartMs,
+  formatTimeHHMMSS,
+  parseTimeOverrideMs,
+  buildStarCutPlan,
+  computeDocStarOrdinals,
+  buildSegmentFilename,
+  countUnlinkedStarDocs,
+  decodeAudioFile,
+  sliceAudioBufferToWavBlob,
+} from './audio-import.js';
 import { MetricsTracker, estimateRefreshRate } from './metrics.js';
 import { loadPerfectFreehand } from './ink.js';
 import { loadPdfJs, DocumentViewer } from './pdf-viewer.js';
@@ -30,6 +43,7 @@ const dom = {
   lblRecAction: $('lblRecAction'),
   btnRecPause: $('btnRecPause'),
   lblRecTimer: $('lblRecTimer'),
+  inputAudioImport: $('inputAudioImport'),
   btnStar: $('btnStar'),
   btnMoreMenu: $('btnMoreMenu'),
 
@@ -92,6 +106,16 @@ const dom = {
   toast: $('toast'),
 
   drawerRecordings: $('drawerRecordings'),
+  audioReminderBar: $('audioReminderBar'),
+  audioImportBox: $('audioImportBox'),
+  audioImportFileName: $('audioImportFileName'),
+  audioImportDuration: $('audioImportDuration'),
+  audioImportLongWarn: $('audioImportLongWarn'),
+  audioImportEstStart: $('audioImportEstStart'),
+  inputAudioStartTime: $('inputAudioStartTime'),
+  audioImportPreview: $('audioImportPreview'),
+  btnAudioImportCut: $('btnAudioImportCut'),
+  btnAudioImportCancel: $('btnAudioImportCancel'),
   selSegmentSec: $('selSegmentSec'),
   btnExportStars: $('btnExportStars'),
   btnClearPageStrokes: $('btnClearPageStrokes'),
@@ -355,6 +379,7 @@ const recorder = new AudioRecorderManager({
     dom.lblSegCount.textContent = String(segments.length);
     dom.lblDrawerSegCount.textContent = String(segments.length);
     renderSegmentsList(segments);
+    updateUnlinkedStarsReminder();
   },
   onWakeLockChange(state) {
     const kind =
@@ -424,7 +449,7 @@ const viewer = new DocumentViewer({
   },
   onStarClick(star) {
     showToast(`⭐ Sayfa ${star.page} (${formatTimeTR(star.epochMs)})`, 1800);
-    recorder.seekToEpochMs(star.epochMs);
+    recorder.seekToEpochMs(star.epochMs, star.id);
   },
   onToast(msg) {
     showToast(msg);
@@ -537,9 +562,189 @@ function openWidthPopover(anchorBtn) {
 }
 
 // --- ⭐ ve Parça Listelerini Çizme ---
+let pendingAudioImport = null;
+
+function updateUnlinkedStarsReminder() {
+  if (!dom.audioReminderBar) return;
+  const info = countUnlinkedStarDocs(stars, recorder.segments);
+  if (info.count > 0) {
+    dom.audioReminderBar.textContent = `Sesi eklenmemiş ⭐'lı sunum: ${info.count}`;
+    dom.audioReminderBar.classList.remove('hidden');
+  } else {
+    dom.audioReminderBar.textContent = '';
+    dom.audioReminderBar.classList.add('hidden');
+  }
+}
+
+function clearPendingAudioImport() {
+  if (pendingAudioImport) {
+    pendingAudioImport.audioBuffer = null;
+    pendingAudioImport = null;
+  }
+  dom.audioImportBox.classList.add('hidden');
+  dom.audioImportLongWarn.classList.add('hidden');
+  dom.audioImportLongWarn.textContent = '';
+  dom.audioImportPreview.textContent = '';
+  dom.btnAudioImportCut.disabled = false;
+}
+
+function refreshAudioImportPreview() {
+  if (!pendingAudioImport) return;
+  const { startEpochMs, durationSec } = pendingAudioImport;
+  const plan = buildStarCutPlan(stars, startEpochMs, durationSec);
+  const endEpochMs = startEpochMs + Math.round(durationSec * 1000);
+  if (plan.groups.length === 0) {
+    dom.audioImportPreview.textContent = `Aralık (${formatTimeTR(startEpochMs)}–${formatTimeTR(endEpochMs)}) içinde ⭐ bulunamadı. Başlangıç saatini düzeltmeyi deneyin.`;
+    dom.btnAudioImportCut.disabled = true;
+    return;
+  }
+  const totalBytes = plan.groups.reduce(
+    (acc, g) => acc + Math.round((g.endSec - g.startSec) * TARGET_SAMPLE_RATE * 2) + 44,
+    0
+  );
+  dom.audioImportPreview.textContent = `${plan.matchedStars.length} ⭐ eşleşti → ${plan.groups.length} WAV parça kesilecek (~${formatBytes(totalBytes)}).`;
+  dom.btnAudioImportCut.disabled = Boolean(pendingAudioImport.busy);
+}
+
+async function handleAudioImportFile(file) {
+  clearPendingAudioImport();
+  showToast('Ses dosyası çözülüyor...', 12000);
+  let audioBuffer;
+  try {
+    audioBuffer = await decodeAudioFile(file);
+  } catch (err) {
+    showToast('Ses dosyası çözülemedi: ' + (err && err.message ? err.message : err), 4500);
+    return;
+  }
+
+  const durationSec = audioBuffer && audioBuffer.duration;
+  if (!Number.isFinite(durationSec) || durationSec <= 0) {
+    showToast('Ses dosyası süresi geçersiz veya boş', 4000);
+    return;
+  }
+
+  const lastMod =
+    Number.isFinite(file.lastModified) && file.lastModified > 0 ? file.lastModified : Date.now();
+  let baseStartEpochMs;
+  try {
+    baseStartEpochMs = computeEstimatedStartMs(lastMod, durationSec);
+  } catch (err) {
+    showToast('Başlangıç saati hesaplanamadı: ' + (err && err.message ? err.message : err), 4500);
+    return;
+  }
+
+  pendingAudioImport = {
+    file,
+    audioBuffer,
+    durationSec,
+    baseStartEpochMs,
+    startEpochMs: baseStartEpochMs,
+    busy: false,
+  };
+
+  dom.audioImportFileName.textContent = file.name || 'Ses dosyası';
+  dom.audioImportDuration.textContent = `Süre: ${formatTimer(durationSec * 1000)} (${Math.round(durationSec / 60)} dk)`;
+  dom.audioImportEstStart.textContent = `Tahmini başlangıç: ${formatTimeHHMMSS(baseStartEpochMs)} (${new Date(baseStartEpochMs).toLocaleDateString('tr-TR')})`;
+  dom.inputAudioStartTime.value = formatTimeHHMMSS(baseStartEpochMs);
+
+  if (durationSec > LONG_AUDIO_WARN_SEC) {
+    const mins = Math.round(durationSec / 60);
+    const warnMsg = `Uyarı: ${mins} dk (>60 dk) uzun ses dosyası — iPad belleği yoğun kullanılabilir, kesim sırasında uygulamayı kapatmayın.`;
+    dom.audioImportLongWarn.textContent = warnMsg;
+    dom.audioImportLongWarn.classList.remove('hidden');
+    showToast(warnMsg, 5000);
+  } else {
+    dom.audioImportLongWarn.classList.add('hidden');
+    showToast('Ses çözüldü — başlangıç saatini kontrol edip kesebilirsiniz.', 2800);
+  }
+
+  dom.audioImportBox.classList.remove('hidden');
+  refreshAudioImportPreview();
+  renderStarsList();
+  renderSegmentsList(recorder.segments);
+  updateUnlinkedStarsReminder();
+  openModal(dom.drawerRecordings);
+}
+
+async function runAudioImportCut() {
+  if (!pendingAudioImport || pendingAudioImport.busy) return;
+  const parsed = parseTimeOverrideMs(
+    pendingAudioImport.baseStartEpochMs,
+    dom.inputAudioStartTime.value
+  );
+  if (parsed == null) {
+    showToast('Saat biçimi HH:MM:SS olmalı (ör. 14:05:00)', 3500);
+    return;
+  }
+  pendingAudioImport.startEpochMs = parsed;
+
+  const plan = buildStarCutPlan(stars, pendingAudioImport.startEpochMs, pendingAudioImport.durationSec);
+  if (plan.groups.length === 0) {
+    showToast('Seçilen aralıkta eşleşen ⭐ işareti yok', 3200);
+    return;
+  }
+
+  pendingAudioImport.busy = true;
+  dom.btnAudioImportCut.disabled = true;
+
+  try {
+    const docs = await getAllDocs().catch(() => []);
+    const docNameMap = new Map(docs.map((d) => [d.id, d.name]));
+    const starOrdinalMap = computeDocStarOrdinals(stars);
+    const kayitId = `import-${Date.now()}`;
+    let savedCount = 0;
+    let linkedStarCount = 0;
+
+    for (let i = 0; i < plan.groups.length; i++) {
+      const group = plan.groups[i];
+      showToast(`Parça kesiliyor ve kaydediliyor: ${i + 1}/${plan.groups.length}...`, 12000);
+      await new Promise((r) => setTimeout(r, 0));
+
+      const wavBlob = sliceAudioBufferToWavBlob(
+        pendingAudioImport.audioBuffer,
+        group.startSec,
+        group.endSec,
+        TARGET_SAMPLE_RATE
+      );
+      const dosya = buildSegmentFilename(group.stars[0], docNameMap, starOrdinalMap);
+      const writeRes = await writeAudioSegment(dosya, wavBlob);
+      const record = {
+        kayitId,
+        sira: i + 1,
+        baslangicEpochMs: group.baslangicEpochMs,
+        bitisEpochMs: group.bitisEpochMs,
+        dosya,
+        mimeType: 'audio/wav',
+        bytes: writeRes.bytes || wavBlob.size,
+        storageBackend: writeRes.backend,
+        source: 'import',
+        starIds: group.stars.map((s) => s.id),
+      };
+      await saveSegmentMeta(record);
+      savedCount += 1;
+      linkedStarCount += group.stars.length;
+    }
+
+    await recorder.reloadSegments();
+    renderStarsList();
+    updateUnlinkedStarsReminder();
+    clearPendingAudioImport();
+    showToast(`${savedCount} ses parçası kaydedildi (${linkedStarCount} ⭐ bağlandı)`, 3500);
+  } catch (err) {
+    const msg = 'Ses kesme/kaydetme hatası: ' + (err && err.message ? err.message : err);
+    showToast(msg, 4500);
+    dom.audioImportPreview.textContent = msg;
+    if (pendingAudioImport) {
+      pendingAudioImport.busy = false;
+      dom.btnAudioImportCut.disabled = false;
+    }
+  }
+}
+
 function renderStarsList() {
   dom.lblStarsCount.textContent = String(stars.length);
   dom.starsList.innerHTML = '';
+  updateUnlinkedStarsReminder();
 
   if (stars.length === 0) {
     const empty = document.createElement('div');
@@ -576,7 +781,7 @@ function renderStarsList() {
       } else if (st.docId) {
         await libraryUI.openDocById(st.docId, st.page);
       }
-      await recorder.seekToEpochMs(st.epochMs);
+      await recorder.seekToEpochMs(st.epochMs, st.id);
       closeModal(dom.drawerRecordings);
     });
 
@@ -966,10 +1171,42 @@ function bindUIEvents() {
     dom.audioBar.classList.add('hidden');
   });
 
+  // Ses Notları içe aktarma
+  dom.inputAudioImport.addEventListener('change', async () => {
+    const file = dom.inputAudioImport.files && dom.inputAudioImport.files[0];
+    dom.inputAudioImport.value = '';
+    if (!file) return;
+    await handleAudioImportFile(file);
+  });
+
+  dom.inputAudioStartTime.addEventListener('input', () => {
+    if (!pendingAudioImport) return;
+    const parsed = parseTimeOverrideMs(
+      pendingAudioImport.baseStartEpochMs,
+      dom.inputAudioStartTime.value
+    );
+    if (parsed == null) {
+      dom.audioImportPreview.textContent = 'Saat biçimi HH:MM:SS olmalı (ör. 14:05:00).';
+      dom.btnAudioImportCut.disabled = true;
+      return;
+    }
+    pendingAudioImport.startEpochMs = parsed;
+    refreshAudioImportPreview();
+  });
+
+  dom.btnAudioImportCut.addEventListener('click', () => {
+    runAudioImportCut();
+  });
+
+  dom.btnAudioImportCancel.addEventListener('click', () => {
+    clearPendingAudioImport();
+  });
+
   // Kayıtlar & ⭐ çekmecesi
   dom.btnRecordings.addEventListener('click', () => {
     renderStarsList();
     renderSegmentsList(recorder.segments);
+    updateUnlinkedStarsReminder();
     openModal(dom.drawerRecordings);
   });
 
