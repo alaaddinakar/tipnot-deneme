@@ -1,5 +1,5 @@
 // TipNot Aşama 0 - Çevrimdışı uygulama kabuğu önbelleği (göreli yollar)
-const CACHE_NAME = 'tipnot-asama0-v2';
+const CACHE_NAME = 'tipnot-asama0-v3';
 
 const CORE_ASSETS = [
   './',
@@ -64,7 +64,7 @@ self.addEventListener('fetch', (event) => {
   // Ağ öncelikli, çevrimdışıyken önbellekten sun
   event.respondWith((async () => {
     try {
-      const networkRes = await fetch(req);
+      const networkRes = await fetch(req, { cache: 'no-cache' });
       if (networkRes && networkRes.ok) {
         const cache = await caches.open(CACHE_NAME);
         cache.put(req, networkRes.clone()).catch(() => {});
