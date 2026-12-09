@@ -1,6 +1,6 @@
 // TipNot Aşama 1 (k1) - Çevrimdışı uygulama kabuğu önbelleği (yalnız bu klasör kapsamı)
 const CACHE_PREFIX = 'tipnot-asama1-';
-const CACHE_NAME = 'tipnot-asama1-v1';
+const CACHE_NAME = 'tipnot-asama1-v2';
 
 const CORE_ASSETS = [
   './',

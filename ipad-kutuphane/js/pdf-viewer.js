@@ -306,6 +306,7 @@ export class DocumentViewer {
       return false;
     }
 
+    const openSeq = (this._openSeq = (this._openSeq || 0) + 1); // yeni açış eskisini geçersiz kılar
     this._destroyPdfDoc();
     this.historyByPage.clear();
     const sizeMB = Math.round((file.size / (1024 * 1024)) * 100) / 100;
@@ -341,6 +342,10 @@ export class DocumentViewer {
       }
 
       const pdfDoc = await loadingTask.promise;
+      if (openSeq !== this._openSeq) {
+        try { pdfDoc.destroy(); } catch (_) {}
+        return false;
+      }
       const openMs = Math.round((performance.now() - tStart) * 10) / 10;
 
       const firstPage = await pdfDoc.getPage(1);
@@ -393,6 +398,7 @@ export class DocumentViewer {
       this.onToast(`PDF açıldı: ilk sayfa ${firstPageMs} ms`);
       return { ok: true, numPages: pdfDoc.numPages };
     } catch (err) {
+      if (openSeq !== this._openSeq) return false; // yerine yenisi açıldı; hata değil
       const failMs = Math.round((performance.now() - tStart) * 10) / 10;
       if (blobUrl) {
         URL.revokeObjectURL(blobUrl);
