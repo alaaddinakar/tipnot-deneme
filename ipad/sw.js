@@ -1,5 +1,5 @@
 // TipNot Aşama 0 - Çevrimdışı uygulama kabuğu önbelleği (göreli yollar)
-const CACHE_NAME = 'tipnot-asama0-v1';
+const CACHE_NAME = 'tipnot-asama0-v2';
 
 const CORE_ASSETS = [
   './',
