@@ -14,7 +14,9 @@ import {
   countUnlinkedStarDocs,
   decodeAudioFile,
   sliceAudioBufferToWavBlob,
+  cutM4aWindowToWavBlob,
 } from './audio-import.js';
+import { parseM4aFile } from './m4a.js';
 import { MetricsTracker, estimateRefreshRate } from './metrics.js';
 import { loadPerfectFreehand } from './ink.js';
 import { loadPdfJs, DocumentViewer } from './pdf-viewer.js';
@@ -564,13 +566,21 @@ function openWidthPopover(anchorBtn) {
 // --- ⭐ ve Parça Listelerini Çizme ---
 let pendingAudioImport = null;
 
-function updateUnlinkedStarsReminder() {
+let reminderSeq = 0;
+async function updateUnlinkedStarsReminder() {
   if (!dom.audioReminderBar) return;
   const info = countUnlinkedStarDocs(stars, recorder.segments);
   if (info.count > 0) {
-    dom.audioReminderBar.textContent = `Sesi eklenmemiş ⭐'lı sunum: ${info.count}`;
+    const seq = ++reminderSeq;
+    const docs = await getAllDocs().catch(() => []);
+    if (seq !== reminderSeq) return;
+    const names = new Map(docs.map((d) => [d.id, d.name]));
+    const list = info.docIds.map((id) => (id === 'blank' ? 'Boş sayfa' : names.get(id) || 'Adsız sunum'));
+    const shown = list.slice(0, 3).join(', ') + (list.length > 3 ? ` +${list.length - 3}` : '');
+    dom.audioReminderBar.textContent = `Sesi eklenmemiş ⭐'lı sunum: ${shown}`;
     dom.audioReminderBar.classList.remove('hidden');
   } else {
+    reminderSeq++;
     dom.audioReminderBar.textContent = '';
     dom.audioReminderBar.classList.add('hidden');
   }
@@ -579,6 +589,7 @@ function updateUnlinkedStarsReminder() {
 function clearPendingAudioImport() {
   if (pendingAudioImport) {
     pendingAudioImport.audioBuffer = null;
+    pendingAudioImport.m4a = null;
     pendingAudioImport = null;
   }
   dom.audioImportBox.classList.add('hidden');
@@ -608,16 +619,27 @@ function refreshAudioImportPreview() {
 
 async function handleAudioImportFile(file) {
   clearPendingAudioImport();
-  showToast('Ses dosyası çözülüyor...', 12000);
-  let audioBuffer;
+  showToast('Ses dosyası okunuyor...', 12000);
+  // 1) m4a (Ses Notları): yalnız başlık okunur, ses ⭐ penceresi başına çözülür
+  let m4a = null;
   try {
-    audioBuffer = await decodeAudioFile(file);
+    m4a = await parseM4aFile(file);
+    if (m4a && !m4a.isAac) m4a = null; // ALAC (kayıpsız) vb.: eski yol
   } catch (err) {
-    showToast('Ses dosyası çözülemedi: ' + (err && err.message ? err.message : err), 4500);
-    return;
+    console.warn('m4a okunamadı, tam çözmeye geçiliyor', err);
+    m4a = null;
+  }
+  let audioBuffer = null;
+  if (!m4a) {
+    try {
+      audioBuffer = await decodeAudioFile(file);
+    } catch (err) {
+      showToast('Ses dosyası çözülemedi: ' + (err && err.message ? err.message : err), 4500);
+      return;
+    }
   }
 
-  const durationSec = audioBuffer && audioBuffer.duration;
+  const durationSec = m4a ? m4a.durationSec : audioBuffer && audioBuffer.duration;
   if (!Number.isFinite(durationSec) || durationSec <= 0) {
     showToast('Ses dosyası süresi geçersiz veya boş', 4000);
     return;
@@ -626,8 +648,14 @@ async function handleAudioImportFile(file) {
   const lastMod =
     Number.isFinite(file.lastModified) && file.lastModified > 0 ? file.lastModified : Date.now();
   let baseStartEpochMs;
+  let startSource = 'dosya saati';
   try {
-    baseStartEpochMs = computeEstimatedStartMs(lastMod, durationSec);
+    if (m4a && Number.isFinite(m4a.creationEpochMs)) {
+      baseStartEpochMs = Math.round(m4a.creationEpochMs);
+      startSource = 'kaydın kendi saati';
+    } else {
+      baseStartEpochMs = computeEstimatedStartMs(lastMod, durationSec);
+    }
   } catch (err) {
     showToast('Başlangıç saati hesaplanamadı: ' + (err && err.message ? err.message : err), 4500);
     return;
@@ -636,6 +664,7 @@ async function handleAudioImportFile(file) {
   pendingAudioImport = {
     file,
     audioBuffer,
+    m4a,
     durationSec,
     baseStartEpochMs,
     startEpochMs: baseStartEpochMs,
@@ -644,10 +673,10 @@ async function handleAudioImportFile(file) {
 
   dom.audioImportFileName.textContent = file.name || 'Ses dosyası';
   dom.audioImportDuration.textContent = `Süre: ${formatTimer(durationSec * 1000)} (${Math.round(durationSec / 60)} dk)`;
-  dom.audioImportEstStart.textContent = `Tahmini başlangıç: ${formatTimeHHMMSS(baseStartEpochMs)} (${new Date(baseStartEpochMs).toLocaleDateString('tr-TR')})`;
+  dom.audioImportEstStart.textContent = `Başlangıç (${startSource}): ${formatTimeHHMMSS(baseStartEpochMs)} (${new Date(baseStartEpochMs).toLocaleDateString('tr-TR')})`;
   dom.inputAudioStartTime.value = formatTimeHHMMSS(baseStartEpochMs);
 
-  if (durationSec > LONG_AUDIO_WARN_SEC) {
+  if (!m4a && durationSec > LONG_AUDIO_WARN_SEC) {
     const mins = Math.round(durationSec / 60);
     const warnMsg = `Uyarı: ${mins} dk (>60 dk) uzun ses dosyası — iPad belleği yoğun kullanılabilir, kesim sırasında uygulamayı kapatmayın.`;
     dom.audioImportLongWarn.textContent = warnMsg;
@@ -700,12 +729,20 @@ async function runAudioImportCut() {
       showToast(`Parça kesiliyor ve kaydediliyor: ${i + 1}/${plan.groups.length}...`, 12000);
       await new Promise((r) => setTimeout(r, 0));
 
-      const wavBlob = sliceAudioBufferToWavBlob(
-        pendingAudioImport.audioBuffer,
-        group.startSec,
-        group.endSec,
-        TARGET_SAMPLE_RATE
-      );
+      const wavBlob = pendingAudioImport.m4a
+        ? (await cutM4aWindowToWavBlob(
+            pendingAudioImport.file,
+            pendingAudioImport.m4a,
+            group.startSec,
+            group.endSec,
+            TARGET_SAMPLE_RATE
+          )).blob
+        : sliceAudioBufferToWavBlob(
+            pendingAudioImport.audioBuffer,
+            group.startSec,
+            group.endSec,
+            TARGET_SAMPLE_RATE
+          );
       const dosya = buildSegmentFilename(group.stars[0], docNameMap, starOrdinalMap);
       const writeRes = await writeAudioSegment(dosya, wavBlob);
       const record = {

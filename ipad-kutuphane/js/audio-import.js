@@ -1,5 +1,7 @@
 // Ses Notları içe aktarma: başlangıç hesabı, ⭐ aralığı birleştirme, 16 kHz mono WAV kodlama
 
+import { readFramesForWindow, framesToAdts } from './m4a.js';
+
 export const TARGET_SAMPLE_RATE = 16000;
 export const STAR_WINDOW_SEC = 120;
 export const LONG_AUDIO_WARN_SEC = 3600; // 60 dakika
@@ -313,4 +315,130 @@ export function sliceAudioBufferToWavBlob(
   );
   const wavBytes = encodeWavPcm16Mono(monoSamples, targetSampleRate);
   return new Blob([wavBytes], { type: 'audio/wav' });
+}
+
+// --- m4a: yalnız ⭐ penceresini çöz (dosyanın tamamı belleğe alınmaz) ---
+
+function concatPlanar(chunks, channels) {
+  let total = 0;
+  for (const c of chunks) total += c[0].length;
+  const out = [];
+  for (let ch = 0; ch < channels; ch++) {
+    const arr = new Float32Array(total);
+    let o = 0;
+    for (const c of chunks) {
+      arr.set(c[Math.min(ch, c.length - 1)], o);
+      o += c[0].length;
+    }
+    out.push(arr);
+  }
+  return out;
+}
+
+// WebCodecs AudioDecoder ile çöz. Desteklenmiyorsa null döner.
+async function decodeWithWebCodecs(win, info) {
+  if (typeof AudioDecoder === 'undefined' || !info.isAac) return null;
+  const config = {
+    codec: `mp4a.40.${info.ascInfo.aot}`,
+    sampleRate: info.sampleRate,
+    numberOfChannels: info.channels,
+    description: info.asc,
+  };
+  try {
+    const sup = await AudioDecoder.isConfigSupported(config);
+    if (!sup || !sup.supported) return null;
+  } catch (_) {
+    return null;
+  }
+  const chunks = [];
+  let rate = info.sampleRate;
+  let firstTsUs = null;
+  let failure = null;
+  const dec = new AudioDecoder({
+    output(ad) {
+      try {
+        if (firstTsUs === null) firstTsUs = ad.timestamp;
+        rate = ad.sampleRate;
+        const planes = [];
+        for (let ch = 0; ch < ad.numberOfChannels; ch++) {
+          const arr = new Float32Array(ad.numberOfFrames);
+          ad.copyTo(arr, { planeIndex: ch, format: 'f32-planar' });
+          planes.push(arr);
+        }
+        chunks.push(planes);
+      } finally {
+        ad.close();
+      }
+    },
+    error(e) {
+      failure = e;
+    },
+  });
+  dec.configure(config);
+  for (const f of win.frames) {
+    dec.decode(
+      new EncodedAudioChunk({
+        type: 'key',
+        timestamp: Math.round(f.timeSec * 1e6),
+        duration: Math.round(f.durSec * 1e6),
+        data: f.data,
+      })
+    );
+  }
+  await dec.flush();
+  dec.close();
+  if (failure) throw failure;
+  if (!chunks.length) return null;
+  const channels = Math.max(...chunks.map((c) => c.length));
+  return { channels: concatPlanar(chunks, channels), sampleRate: rate, startSec: firstTsUs / 1e6 };
+}
+
+// ADTS + decodeAudioData ile çöz (16 kHz OfflineAudioContext: az bellek).
+async function decodeWithAdts(win, info) {
+  const adts = framesToAdts(win.frames, info.ascInfo);
+  const Off = typeof window !== 'undefined' && (window.OfflineAudioContext || window.webkitOfflineAudioContext);
+  const Ctx = typeof window !== 'undefined' && (window.AudioContext || window.webkitAudioContext);
+  let ctx = null;
+  try {
+    ctx = Off ? new Off(1, 1, TARGET_SAMPLE_RATE) : new Ctx();
+  } catch (_) {
+    ctx = new Ctx();
+  }
+  try {
+    const buf = await new Promise((resolve, reject) => {
+      const ret = ctx.decodeAudioData(adts.buffer, resolve, (e) => reject(e || new Error('ADTS çözülemedi')));
+      if (ret && typeof ret.then === 'function') ret.then(resolve, reject);
+    });
+    const channels = [];
+    for (let c = 0; c < buf.numberOfChannels; c++) channels.push(buf.getChannelData(c));
+    return { channels, sampleRate: buf.sampleRate, startSec: win.firstTimeSec };
+  } finally {
+    if (ctx && typeof ctx.close === 'function' && !Off) {
+      try {
+        await ctx.close();
+      } catch (_) {}
+    }
+  }
+}
+
+export async function cutM4aWindowToWavBlob(file, info, startSec, endSec, targetSampleRate = TARGET_SAMPLE_RATE) {
+  const win = await readFramesForWindow(file, info, startSec, endSec);
+  if (!win.frames.length) throw new Error('Bu aralıkta ses karesi yok');
+  let pcm = null;
+  let yol = '';
+  try {
+    pcm = await decodeWithWebCodecs(win, info);
+    if (pcm) yol = 'webcodecs';
+  } catch (_) {
+    pcm = null;
+  }
+  if (!pcm) {
+    pcm = await decodeWithAdts(win, info);
+    yol = 'adts';
+  }
+  const startSample = Math.max(0, (startSec - pcm.startSec) * pcm.sampleRate);
+  const endSample = Math.max(startSample, (endSec - pcm.startSec) * pcm.sampleRate);
+  const mono = mixdownAndResampleLinear(pcm.channels, pcm.sampleRate, startSample, endSample, targetSampleRate);
+  const wav = encodeWavPcm16Mono(mono, targetSampleRate);
+  return { blob: new Blob([wav], { type: 'audio/wav' }), yol };
 }
