@@ -1,0 +1,95 @@
+<!DOCTYPE html>
+<html lang="tr" data-tema="mavi">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self' 'wasm-unsafe-eval' 'sha256-iIg5AmWNZxX20EwwOGuWyPPYHlDqgQolIxbWPx1iChM='; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src blob: data:; font-src 'self' data: blob:; worker-src 'self' blob:; connect-src 'self' blob: data: https:; object-src 'none'; base-uri 'none'; form-action 'none'">
+<meta name="robots" content="noindex">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<title>TipNot</title>
+<link rel="stylesheet" href="styles.css">
+<script>try{const t=localStorage.getItem('tipnot.tema');if(t==='mavi'||t==='yesil'||t==='pembe')document.documentElement.dataset.tema=t;}catch{}</script>
+</head>
+<body>
+<div class="app">
+  <!-- Sekme çubuğu -->
+  <header class="tabbar">
+    <button class="tb-home" data-i="home" aria-label="Belgeler"></button>
+    <div class="tab active">
+      <button class="tab-title" data-menu="sekme" aria-label="Belge menüsü">7. Meme <span data-i="chev" class="tab-chev"></span></button>
+      <button class="tab-close" data-i="x" aria-label="Sekmeyi kapat"></button>
+    </div>
+  </header>
+
+  <!-- Araç çubuğu -->
+  <nav class="toolbar">
+    <div class="tb-group">
+      <button data-i="sidebar" aria-label="Sayfalar"></button>
+      <button data-i="search" aria-label="Ara"></button>
+      <button data-i="ai" aria-label="Yapay zekâ"></button>
+      <button data-i="readonly" aria-label="Salt okunur"></button>
+    </div>
+    <div class="tb-group tb-center">
+      <button data-i="lasso" data-tool="lasso" aria-label="Kement"></button>
+      <span class="tb-sep"></span>
+      <button data-i="pen" data-tool="pen" class="on" aria-label="Kalem"></button>
+      <button data-i="eraser" data-tool="eraser" aria-label="Silgi"></button>
+      <button data-i="highlighter" data-tool="highlighter" aria-label="Vurgulayıcı"></button>
+      <button data-i="text" data-tool="text" aria-label="Metin"></button>
+      <button data-i="sticker" data-tool="sticker" aria-label="Şekil ve çıkartma"></button>
+      <button data-i="image" data-tool="image" aria-label="Resim"></button>
+      <button data-i="note" data-tool="note" aria-label="Yapışkan not"></button>
+      <button data-i="elements" data-tool="elements" aria-label="Öğeler"></button>
+      <span class="tb-sep"></span>
+      <button data-i="mic" aria-label="Ses kaydı"></button>
+      <button data-i="timer" aria-label="Zamanlayıcı"></button>
+      <button data-i="accessories" data-menu="aksesuar" class="wide" aria-label="Aksesuarlar"></button>
+    </div>
+    <div class="tb-group">
+      <button data-i="addpage" data-menu="sayfaEkle" aria-label="Sayfa ekle"></button>
+      <button data-i="share" data-menu="paylas" aria-label="Paylaş"></button>
+      <button data-i="more" data-menu="dahaFazla" aria-label="Daha fazlası"></button>
+    </div>
+  </nav>
+
+  <!-- Çalışma alanı: kenar çubuğu + tuval -->
+  <div class="workspace">
+    <aside class="sidebar" id="sidebar" aria-label="Sayfa kenar çubuğu" aria-hidden="true">
+      <div class="seg sb-seg" role="tablist" aria-label="Kenar çubuğu görünümü">
+        <button class="on" data-sb-tab="thumbs" role="tab" aria-selected="true">Küçük resimler</button>
+        <button data-sb-tab="outline" role="tab" aria-selected="false">Anahat</button>
+      </div>
+      <div class="sb-body" id="sbThumbs"></div>
+      <div class="sb-body sb-outline" id="sbOutline" hidden></div>
+    </aside>
+
+    <!-- Tuval -->
+    <main class="canvas">
+      <div class="undo">
+        <button data-i="undo" aria-label="Geri al"></button>
+        <button data-i="redo" class="dim" aria-label="Yinele"></button>
+      </div>
+
+      <div class="palette" id="palette" role="toolbar" aria-label="Araç seçenekleri"></div>
+
+      <div class="pages" id="pages" aria-label="Sayfalar"></div>
+      <button class="page-pill" id="pagePill" aria-label="Sayfa numarası">91 / 93</button>
+    </main>
+  </div>
+</div>
+
+<div id="popover" class="popover" hidden></div>
+<div id="toast" class="toast" role="status" aria-live="polite">Şu anda bu özellik kullanımda değil</div>
+<div class="portrait-warn" role="alert" aria-live="polite">
+  <svg viewBox="0 0 64 64" aria-hidden="true">
+    <rect x="18" y="8" width="28" height="40" rx="4"/>
+    <circle cx="32" cy="43" r="1.6" fill="currentColor"/>
+    <path d="M49 22a18 18 0 0 1 2 20M47 40l4 2 2-4"/>
+  </svg>
+  <p>TipNot yatay kullanım için tasarlandı. Lütfen iPad'i yan çevirin.</p>
+</div>
+<script src="app.js"></script>
+<script src="ice-aktar.js"></script>
+<script src="kalem.js"></script>
+<script src="islev.js"></script>
+</body>
+</html>
